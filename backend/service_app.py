@@ -113,12 +113,20 @@ class OrderQuery(BaseModel):
 
 
 def create_app(role: str) -> FastAPI:
-    checks = {
+    # 角色拼错时在导入期就失败，但必须给出可读信息：容器只会打印一行
+    # 裸 KeyError，运维很难联想到是 COMMERCE_SERVICE_ROLE 配错了。
+    readiness_checks = {
         "identity": (check_auth_db_connection,),
         "commerce": (check_db_connection, check_event_db_connection, check_import_db_connection),
         "ai": (check_auth_db_connection,),
         "portal": (),
-    }[role]
+    }
+    if role not in readiness_checks:
+        raise ValueError(
+            f"未知的 COMMERCE_SERVICE_ROLE={role!r}，"
+            f"可选值：{', '.join(sorted(readiness_checks))}"
+        )
+    checks = readiness_checks[role]
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

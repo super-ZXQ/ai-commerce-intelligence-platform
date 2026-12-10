@@ -179,7 +179,9 @@ services:
 
 
   backend:
-    command: [uvicorn, backend.service_app:app, --host, "0.0.0.0", --port, "8000"]
+    # portal 不继承 x-service，自带 command，因此必须显式带上 keepalive：Nginx upstream
+    # backend 同样缓存 60s 长连接，漏掉会让 portal 路由重现偶发 502。
+    command: [uvicorn, backend.service_app:app, --host, "0.0.0.0", --port, "8000", "--timeout-keep-alive", "75"]
     environment: !override
       COMMERCE_SERVICE_ROLE: portal
       BI_HEALTH_URL: http://streamlit:8501/BI/_stcore/health
