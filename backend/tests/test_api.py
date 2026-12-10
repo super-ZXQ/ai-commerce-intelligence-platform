@@ -846,6 +846,46 @@ class TestOrderEvents:
         assert after_cancel["total_orders"] == after_refund["total_orders"]
 
     @pytest.mark.asyncio
+    async def test_stale_event_version_is_rejected_and_keeps_terminal_state(
+        self, authed_client: AsyncClient
+    ):
+        """乱序到达的低版本事件必须被拒，且不能覆盖已确定的终态。
+
+        版本单调性是账本与读模型不分叉的前提：一旦允许低版本回放，
+        退款/取消后的订单会被旧事件改回 ACTIVE，经营指标随之漂移。
+        """
+        order_id = f"STALE-{uuid4().hex[:16]}"
+        assert (
+            await authed_client.post("/api/order-events", json=_created_event(order_id, version=1))
+        ).json()["results"][0]["status"] == "processed"
+
+        refund_id = str(uuid4())
+        refunded = {
+            "event_id": refund_id, "order_id": order_id, "event_type": "ORDER_REFUNDED",
+            "occurred_at": datetime.now(UTC).isoformat(), "version": 2, "source": "pytest", "payload": {},
+        }
+        assert (
+            await authed_client.post("/api/order-events", json=refunded)
+        ).json()["results"][0]["status"] == "processed"
+
+        # 乱序到达的低版本退款：必须拒绝，而不是把订单再改一次。
+        stale = {
+            "event_id": str(uuid4()), "order_id": order_id, "event_type": "ORDER_REFUNDED",
+            "occurred_at": datetime.now(UTC).isoformat(), "version": 1, "source": "pytest", "payload": {},
+        }
+        stale_result = (await authed_client.post("/api/order-events", json=stale)).json()["results"][0]
+        assert stale_result["status"] == "rejected"
+        assert "版本" in stale_result["reason"]
+
+        # 终态不可被另一种终态覆盖：已退款后取消必须被拒。
+        late_cancel = {
+            "event_id": str(uuid4()), "order_id": order_id, "event_type": "ORDER_CANCELLED",
+            "occurred_at": datetime.now(UTC).isoformat(), "version": 3, "source": "pytest", "payload": {},
+        }
+        cancel_result = (await authed_client.post("/api/order-events", json=late_cancel)).json()["results"][0]
+        assert cancel_result["status"] == "rejected"
+
+    @pytest.mark.asyncio
     async def test_data_version_bumps_only_for_processed_events(self, authed_client: AsyncClient):
         order_id = f"VERSION-{uuid4().hex[:16]}"
         before = await _data_version()
