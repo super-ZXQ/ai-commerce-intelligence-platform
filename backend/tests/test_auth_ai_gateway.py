@@ -888,7 +888,9 @@ class TestFrontendBoundaries:
         ):
             assert forbidden not in source
         assert "BiApiClient" in source
-        assert "fetch_orders" in source
+        # 看板改为服务端聚合后，页面只调用聚合接口，不再自行拉取订单分页。
+        assert "fetch_sales_dashboard" in source
+        assert "fetch_rfm_dashboard" in source
         assert "fetch_rfm_export" in source
         assert "data:export" in source
         # 导出必须由显式按钮触发，浏览分群/切换参数不得调用导出接口。

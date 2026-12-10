@@ -184,6 +184,16 @@ class BiApiClient:
             )
         return rows
 
+    def fetch_sales_dashboard(self, params: dict | None = None) -> dict:
+        self._require_token()
+        with self._client() as client:
+            return self._request(client, "GET", "/api/bi/sales-dashboard", params=params).json()
+
+    def fetch_rfm_dashboard(self, params: dict) -> dict:
+        self._require_token()
+        with self._client() as client:
+            return self._request(client, "GET", "/api/bi/rfm-dashboard", params=params).json()
+
     def fetch_rfm_export(
         self,
         *,

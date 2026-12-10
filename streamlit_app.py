@@ -1,6 +1,6 @@
 # RFM 分层页面 v3.0 | 符合 CDP 数据产品规范
 import os
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import numpy as np
 import pandas as pd
@@ -11,10 +11,8 @@ import streamlit as st
 from backend.utils.rfm_scoring import (
     AT_RISK_SEGMENTS,
     HIGH_VALUE_SEGMENTS,
-    assign_segment,
 )
 from bi_api import BiApiClient, BiApiError, BiAuthError, BiPermissionError
-from bi_rfm import score_rfm_frame
 from bi_style import BI_DASHBOARD_CSS
 
 # ══════════════════════════════════════════════════════════════
@@ -109,15 +107,7 @@ BACKEND_API_URL = os.environ.get('BACKEND_API_URL', 'http://localhost:8000').rst
 AUTH_COOKIE_NAME = os.environ.get('AUTH_COOKIE_NAME', 'ea_session')
 LOGIN_URL = os.environ.get('LOGIN_URL', 'http://localhost:8000/login')
 
-_BI_COLUMNS = {
-    'order_no': '订单号',
-    'order_time': '下单时间',
-    'payment_time': '付款时间',
-    'payment_amount': '付款金额',
-    'user_name': '用户名',
-    'product_id': '商品编号',
-    'platform_type': '平台类型',
-}
+
 
 
 def _session_token() -> str:
@@ -161,19 +151,6 @@ _bi_scopes = set(bi_session.get('scopes') or [])
 export_allowed = 'data:export' in _bi_scopes
 
 
-@st.cache_data(ttl=30, show_spinner="正在加载数据，请稍候...")
-def load_data(refresh_token: int = 0) -> tuple[pd.DataFrame, str]:
-    """经后端读取非取消订单；refresh_token 只用于手动刷新时失效页面缓存。"""
-    rows = _bi_client().fetch_orders()
-    if not rows:
-        raise RuntimeError('业务库暂无订单数据')
-    frame = pd.DataFrame(rows).rename(columns=_BI_COLUMNS)
-    frame['下单时间'] = pd.to_datetime(frame['下单时间'])
-    frame['付款时间'] = pd.to_datetime(frame['付款时间'])
-    frame['付款金额'] = frame['付款金额'].astype(float)
-    return frame, '后端 API（非取消订单）'
-
-
 def load_rfm_export(
     segment: str,
     reference_date: str,
@@ -196,29 +173,20 @@ def load_rfm_export(
 
 page = st.sidebar.selectbox("选择看板页面", ["销售总览", "RFM 客户分层"])
 st.sidebar.caption(f"登录账号：{bi_session.get('username', '')}")
-if st.sidebar.button("刷新数据", help="重新经后端读取数据；页面缓存最长 30 秒"):
-    st.session_state['data_refresh_token'] = st.session_state.get('data_refresh_token', 0) + 1
+if st.sidebar.button("刷新数据", help="重新请求看板数据，聚合快照最多复用 15 秒"):
     # 数据刷新后旧导出文件必须失效，避免下载到刷新前的结果。
     st.session_state.pop('rfm_export', None)
-    load_data.clear()
     st.rerun()
 
-with st.spinner("正在加载数据..."):
-    try:
-        df, data_source = load_data(st.session_state.get('data_refresh_token', 0))
-        st.success(f"成功加载 {len(df):,} 条订单数据（来源：{data_source}）")
-    except BiAuthError:
+def _show_data_error(exc: BiApiError) -> None:
+    if isinstance(exc, BiAuthError):
         _render_login_gate()
-        st.stop()
-    except BiPermissionError as exc:
+    elif isinstance(exc, BiPermissionError):
         st.error(f"当前账号无权读取数据：{exc.message}")
-        st.stop()
-    except BiApiError as exc:
+    else:
         st.error(f"后端数据加载失败：{exc.message}")
-        st.stop()
-    except Exception as e:
-        st.error(f"数据加载失败：{e}")
-        st.stop()
+    st.stop()
+
 
 # ══════════════════════════════════════════════════════════════
 # 销售总览
@@ -228,31 +196,37 @@ if page == "销售总览":
     st.markdown("---")
 
     st.sidebar.header("筛选条件")
-    platforms = st.sidebar.multiselect("选择平台", options=df['平台类型'].unique(), default=df['平台类型'].unique())
-    min_date = df['下单时间'].min().date()
-    max_date = df['下单时间'].max().date()
-    date_range = st.sidebar.date_input("选择日期范围", value=(min_date, max_date), min_value=min_date, max_value=max_date)
-
-    if len(date_range) == 2:
-        start_date, end_date = date_range
-        mask = (df['平台类型'].isin(platforms)) & (df['下单时间'].dt.date >= start_date) & (df['下单时间'].dt.date <= end_date)
-        filtered_df = df[mask].copy()
-    else:
-        filtered_df = df[df['平台类型'].isin(platforms)].copy()
+    try:
+        dashboard = _bi_client().fetch_sales_dashboard()
+        options = dashboard["options"]
+        if not options["start_date"] or not options["end_date"]:
+            st.warning("业务库暂无订单数据")
+            st.stop()
+        platforms = st.sidebar.multiselect("选择平台", options["platforms"], default=options["platforms"])
+        min_date = date.fromisoformat(options["start_date"])
+        max_date = date.fromisoformat(options["end_date"])
+        date_range = st.sidebar.date_input("选择日期范围", value=(min_date, max_date),
+                                           min_value=min_date, max_value=max_date)
+        params = {"platform": platforms, "filter_platforms": True}
+        if len(date_range) == 2:
+            params.update(start_date=date_range[0].isoformat(), end_date=date_range[1].isoformat())
+        if platforms != options["platforms"] or (len(date_range) == 2 and date_range != (min_date, max_date)):
+            dashboard = _bi_client().fetch_sales_dashboard(params)
+    except BiApiError as exc:
+        _show_data_error(exc)
+    data_source = "后端 API（非取消订单）"
+    st.success(f"成功加载 {options['order_count']:,} 条订单数据（来源：{data_source}）")
 
     st.subheader("核心指标")
     col1, col2, col3, col4 = st.columns(4)
-    total_sales = filtered_df['付款金额'].sum()
-    total_orders = filtered_df['订单号'].nunique()
-    total_users = filtered_df['用户名'].nunique()
-    avg_order_value = total_sales / total_orders if total_orders > 0 else 0
-
-    # 提前计算各派生量，添加空数据保护
-    unique_days = filtered_df['下单时间'].dt.date.unique()
-    n_unique_days = len(unique_days)
-    daily_avg_sales = total_sales / n_unique_days if n_unique_days > 0 else 0
-    overall_unique_users = df['用户名'].nunique()
-    overall_avg = df['付款金额'].mean() if len(df) > 0 else 0
+    totals = dashboard["totals"]
+    total_sales = totals["sales"]
+    total_orders = totals["orders"]
+    total_users = totals["users"]
+    avg_order_value = total_sales / total_orders if total_orders else 0
+    daily_avg_sales = total_sales / totals["days"] if totals["days"] else 0
+    overall_unique_users = options["user_count"]
+    overall_avg = options["average_payment"]
 
     col1.metric(label="总销售额", value=_format_currency_cn(total_sales), delta=f"{daily_avg_sales:,.0f} 元/天")
     col2.metric(label="总订单数", value=f"{total_orders:,}", delta=f"平均每用户 {total_orders/total_users:.1f} 单" if total_users > 0 else "0")
@@ -264,7 +238,7 @@ if page == "销售总览":
     col_chart1, col_chart2 = st.columns([2, 1])
 
     with col_chart1:
-        daily_sales = filtered_df.groupby(filtered_df['下单时间'].dt.date)['付款金额'].sum().reset_index()
+        daily_sales = pd.DataFrame(dashboard['daily'], columns=['date', 'sales'])
         daily_sales.columns = ['日期', '销售额']
         fig_line = px.line(daily_sales, x='日期', y='销售额', markers=True, title="每日销售额变化趋势")
         fig_line.update_traces(line={"width": 3, "color": "#1565C0"}, marker={"size": 6})
@@ -272,14 +246,18 @@ if page == "销售总览":
         st.plotly_chart(fig_line, width='stretch')
 
     with col_chart2:
-        platform_sales = filtered_df.groupby('平台类型')['付款金额'].sum().reset_index()
+        platform_sales = pd.DataFrame(dashboard['platforms'], columns=['platform', 'sales']).rename(
+            columns={'platform': '平台类型', 'sales': '付款金额'},
+        )
         fig_pie = px.pie(platform_sales, values='付款金额', names='平台类型', title="平台销售占比", hole=0.4, color_discrete_sequence=_CHART_SEQUENCE)
         fig_pie.update_traces(textposition='inside', textinfo='percent+label')
         fig_pie.update_layout(**_PLOTLY_LAYOUT_DEFAULTS)
         st.plotly_chart(fig_pie, width='stretch')
 
     st.subheader("商品销售额 TOP10")
-    top_products = filtered_df.groupby('商品编号')['付款金额'].sum().nlargest(10).reset_index()
+    top_products = pd.DataFrame(dashboard['products'], columns=['product_id', 'sales']).rename(
+        columns={'product_id': '商品编号', 'sales': '付款金额'},
+    )
     fig_bar = px.bar(top_products, x='商品编号', y='付款金额', title="销售额 TOP10 商品", color='付款金额', color_continuous_scale=_BLUE_SCALE)
     fig_bar.update_layout(**_PLOTLY_LAYOUT_DEFAULTS)
     fig_bar.update_layout(xaxis_title="商品编号", yaxis_title="销售额 (元)")
@@ -287,7 +265,9 @@ if page == "销售总览":
     st.plotly_chart(fig_bar, width='stretch')
 
     st.subheader("用户消费 TOP10")
-    top_users = filtered_df.groupby('用户名')['付款金额'].sum().nlargest(10).reset_index()
+    top_users = pd.DataFrame(dashboard['users'], columns=['user_name', 'sales']).rename(
+        columns={'user_name': '用户名', 'sales': '付款金额'},
+    )
     fig_user = px.bar(top_users, x='付款金额', y='用户名', orientation='h', title="消费金额 TOP10 用户", color='付款金额', color_continuous_scale=_TEAL_SCALE)
     fig_user.update_layout(**_PLOTLY_LAYOUT_DEFAULTS)
     fig_user.update_layout(xaxis_title="消费金额 (元)", yaxis_title="用户")
@@ -301,15 +281,23 @@ if page == "销售总览":
 # RFM 分层分析
 # ══════════════════════════════════════════════════════════════
 elif page == "RFM 客户分层":
+    try:
+        options = _bi_client().fetch_sales_dashboard()["options"]
+    except BiApiError as exc:
+        _show_data_error(exc)
+    if not options["start_date"] or not options["end_date"]:
+        st.warning("业务库暂无订单数据")
+        st.stop()
+
 
     # ── 侧边栏参数 ──
     st.sidebar.header("RFM 参数设置")
     n_bins = st.sidebar.slider("分位数分组数", min_value=3, max_value=10, value=5, step=1)
     ref_date_input = st.sidebar.date_input(
         "参考日期",
-        value=df['下单时间'].max().date(),
-        min_value=df['下单时间'].min().date(),
-        max_value=df['下单时间'].max().date(),
+        value=date.fromisoformat(options["end_date"]),
+        min_value=date.fromisoformat(options["start_date"]),
+        max_value=date.fromisoformat(options["end_date"]),
     )
     r_threshold = st.sidebar.slider("R 评分阈值（≤此值为高）", min_value=2, max_value=n_bins, value=3, step=1,
                                     help="R评分 ≤ 此值视为近期活跃")
@@ -318,64 +306,17 @@ elif page == "RFM 客户分层":
     m_threshold = st.sidebar.slider("M 评分阈值（≥此值为高）", min_value=2, max_value=n_bins, value=3, step=1,
                                     help="M评分 ≥ 此值视为高消费金额")
 
-    # ── RFM计算 ──
-    paid_df = df[
-        (df['付款金额'] > 0)
-        & (df['下单时间'].dt.date <= ref_date_input)
-    ].copy()
-    if len(paid_df) == 0:
-        st.warning("当前筛选条件下无有效付款数据，无法进行 RFM 分析。")
-        st.stop()
-
-    @st.cache_data(show_spinner="正在计算RFM指标...")
-    def _score_rfm_frame(_paid_df, ref_date, n_bins_val, data_version):
-        """对已过滤的付款订单 DataFrame 计算 R/F/M 评分。
-
-        _paid_df 加下划线前缀使 st.cache_data 跳过其哈希；data_version
-        显式参与缓存键，保证订单数据变化后重新计算。日期口径由
-        bi_rfm.score_rfm_frame 统一，参考日当天订单 recency 为 0。
-        """
-        canonical = _paid_df.rename(columns={
-            '用户名': 'user_name',
-            '下单时间': 'order_time',
-            '订单号': 'order_no',
-            '付款金额': 'payment_amount',
-        })
-        rfm = score_rfm_frame(canonical, ref_date, n_bins_val)
-        return rfm.rename(columns={'user_name': '用户名'})
-
-    _user_stats = paid_df.groupby('用户名').agg(
-        order_count=('订单号', 'nunique'),
-        total_amount=('付款金额', 'sum'),
-        latest_order_time=('下单时间', 'max'),
-    ).reset_index()
-    _cache_key = hash((
-        tuple(paid_df['用户名'].values),
-        tuple(_user_stats['order_count'].values),
-        tuple(_user_stats['total_amount'].round(2).values),
-        # R 值依赖最近下单时间，日期变化也必须触发重新计算。
-        tuple(_user_stats['latest_order_time'].astype('int64').values),
-    ))
-    rfm = _score_rfm_frame(paid_df, ref_date_input, n_bins, _cache_key)
-
-    if '平台类型' in paid_df.columns:
-        user_platform = paid_df.groupby('用户名')['平台类型'].agg(
-            lambda x: x.mode().iloc[0] if len(x.mode()) > 0 else x.iloc[0]
-        ).reset_index().rename(columns={'平台类型': '平台'})
-        rfm = rfm.merge(user_platform, on='用户名', how='left')
-
-    # ── 分层逻辑（R≤阈值=高，F/M≥阈值=高）──
-    rfm['客户分层'] = rfm.apply(
-        lambda row: assign_segment(
-            row['r_score'],
-            row['f_score'],
-            row['m_score'],
-            r_threshold,
-            f_threshold,
-            m_threshold,
-        ),
-        axis=1,
-    ).astype(str)
+    rfm_params = {
+        "reference_date": ref_date_input.isoformat(), "n_bins": n_bins,
+        "r_threshold": r_threshold, "f_threshold": f_threshold, "m_threshold": m_threshold,
+    }
+    try:
+        rfm_summary = _bi_client().fetch_rfm_dashboard(rfm_params)
+    except BiApiError as exc:
+        _show_data_error(exc)
+    segments = pd.DataFrame(rfm_summary["groups"]).set_index("segment")
+    cube = pd.DataFrame(rfm_summary["cube"]).rename(columns={"platform": "平台", "segment": "客户分层"})
+    st.success(f"成功加载 {options['order_count']:,} 条订单的统计结果")
 
     seg_order = ["重要价值客户", "重要发展客户", "重要保持客户", "重要挽留客户",
                  "一般价值客户", "一般发展客户", "一般保持客户", "一般挽留客户"]
@@ -383,8 +324,8 @@ elif page == "RFM 客户分层":
     # 四大核心分层（高管视角聚焦）
     core_segments = ["重要保持客户", "重要挽留客户", "一般保持客户", "一般挽留客户"]
 
-    total_users = len(rfm)
-    total_gmv = rfm['monetary'].sum() if total_users > 0 else 0
+    total_users = int(segments['count'].sum())
+    total_gmv = segments['gmv'].sum()
 
     # ── 页面标题 ──
     st.title("RFM 客户分层分析")
@@ -403,16 +344,13 @@ elif page == "RFM 客户分层":
         # ── KPI 指标卡 ──
         # 口径与 /api/rfm/overview 同源（backend/utils/rfm_scoring 单一定义）：
         # 高价值 = 重要价值/发展/保持；重要挽留属流失预警，两边不重复计数。
-        high_value_mask = rfm['客户分层'].astype(str).isin(HIGH_VALUE_SEGMENTS)
-        high_value_count = int(high_value_mask.sum())
-        high_value_pct = high_value_count / total_users * 100 if total_users > 0 else 0
-
-        risk_mask = rfm['客户分层'].astype(str).isin(AT_RISK_SEGMENTS)
-        risk_count = int(risk_mask.sum())
-        risk_pct = risk_count / total_users * 100 if total_users > 0 else 0
-
-        high_value_gmv = rfm.loc[high_value_mask, 'monetary'].sum()
-        high_value_gmv_pct = high_value_gmv / total_gmv * 100 if total_gmv > 0 else 0
+        high_value = segments.loc[segments.index.isin(HIGH_VALUE_SEGMENTS)]
+        high_value_count = int(high_value['count'].sum())
+        high_value_pct = high_value_count / total_users * 100 if total_users else 0
+        risk_count = int(segments.loc[segments.index.isin(AT_RISK_SEGMENTS), 'count'].sum())
+        risk_pct = risk_count / total_users * 100 if total_users else 0
+        high_value_gmv = high_value['gmv'].sum()
+        high_value_gmv_pct = high_value_gmv / total_gmv * 100 if total_gmv else 0
 
         k1, k2, k3 = st.columns(3)
         with k1:
@@ -440,10 +378,10 @@ elif page == "RFM 客户分层":
         st.markdown("---")
 
         # ── 分群完整性检测 ──
-        all_seg_counts = rfm['客户分层'].astype(str).value_counts()
+        all_seg_counts = segments['count']
         empty_segments = [s for s in seg_order if all_seg_counts.get(s, 0) == 0]
         if empty_segments:
-            avg_freq = rfm['frequency'].mean()
+            avg_freq = (segments['frequency'] * segments['count']).sum() / total_users
             suggest_f = min(3, f_threshold - 1) if avg_freq < 2 else f_threshold
             st.warning(
                 f"当前参数下 **{len(empty_segments)} 个分群为空**："
@@ -458,10 +396,9 @@ elif page == "RFM 客户分层":
         col_ring, col_table = st.columns([2, 3])
 
         with col_ring:
-            seg_summary = rfm.groupby('客户分层').agg(
-                人数=('用户名', 'count'),
-                总GMV=('monetary', 'sum'),
-            ).reset_index()
+            seg_summary = segments.reset_index().rename(columns={
+                "segment": "客户分层", "count": "人数", "gmv": "总GMV",
+            })
 
             # 核心分层 vs 其他
             seg_summary['分组'] = seg_summary['客户分层'].apply(
@@ -503,13 +440,10 @@ elif page == "RFM 客户分层":
             st.plotly_chart(fig_ring, width='stretch')
 
         with col_table:
-            table_data = rfm.groupby('客户分层').agg(
-                人数=('用户名', 'count'),
-                总GMV=('monetary', 'sum'),
-                人均GMV=('monetary', 'mean'),
-                平均R=('recency_days', 'mean'),
-                平均F=('frequency', 'mean'),
-            ).reset_index()
+            table_data = segments.reset_index().rename(columns={
+                "segment": "客户分层", "count": "人数", "gmv": "总GMV", "recency": "平均R", "frequency": "平均F",
+            })
+            table_data['人均GMV'] = table_data['总GMV'] / table_data['人数']
             table_data['占比'] = table_data['人数'] / total_users * 100
             table_data = table_data.sort_values('人数', ascending=False)
 
@@ -558,8 +492,8 @@ elif page == "RFM 客户分层":
         with col_ctrl:
             st.markdown("##### 控制面板")
             filter_platform = []
-            if '平台' in rfm.columns:
-                platform_options = sorted(rfm['平台'].dropna().unique().tolist())
+            if '平台' in cube.columns:
+                platform_options = sorted(set(cube['平台']) - {''})
                 filter_platform = st.multiselect("平台筛选", options=platform_options, default=platform_options, key="matrix_platform")
 
             r_range = st.slider("R 评分范围", 1, n_bins, (1, n_bins), key="matrix_r")
@@ -572,23 +506,25 @@ elif page == "RFM 客户分层":
 
             st.markdown("---")
         with col_matrix:
-            rfm_m = rfm.copy()
+            rfm_m = cube.copy()
             if filter_platform and '平台' in rfm_m.columns:
                 rfm_m = rfm_m[rfm_m['平台'].isin(filter_platform)]
             rfm_m = rfm_m[rfm_m['r_score'].between(r_range[0], r_range[1])]
             with col_ctrl:
-                st.metric("当前客户数", f"{len(rfm_m):,}")
+                st.metric("当前客户数", f"{rfm_m['count'].sum():,}")
 
             # ── 预聚合 F×M ──
             all_f = list(range(1, n_bins + 1))
             all_m = list(range(1, n_bins + 1))
 
             fm_agg = rfm_m.groupby(['f_score', 'm_score']).agg(
-                客户数=('用户名', 'count'),
-                总GMV=('monetary', 'sum'),
-                平均R=('recency_days', 'mean'),
-                主要分层=('客户分层', lambda x: x.mode().iloc[0] if len(x.mode()) > 0 else x.iloc[0]),
+                客户数=('count', 'sum'), 总GMV=('gmv', 'sum'), 平均R=('recency_sum', 'sum'),
             ).reset_index()
+            fm_agg['平均R'] = fm_agg['平均R'] / fm_agg['客户数']
+            dominant = (rfm_m.groupby(['f_score', 'm_score', '客户分层'])['count'].sum().reset_index()
+                        .sort_values(['count', '客户分层'], ascending=[False, True])
+                        .drop_duplicates(['f_score', 'm_score']).rename(columns={'客户分层': '主要分层'}))
+            fm_agg = fm_agg.merge(dominant[['f_score', 'm_score', '主要分层']], on=['f_score', 'm_score'], how='left')
 
             full_idx = pd.MultiIndex.from_product([all_f, all_m], names=['f_score', 'm_score'])
             fm_agg = fm_agg.set_index(['f_score', 'm_score']).reindex(full_idx).reset_index()
@@ -702,7 +638,7 @@ elif page == "RFM 客户分层":
             # ── 辅助图：R评分分布堆叠柱状图 ──
             st.markdown("##### R 评分分布（按分层堆叠）")
 
-            r_seg = rfm_m.groupby(['r_score', '客户分层']).size().reset_index(name='客户数')
+            r_seg = rfm_m.groupby(['r_score', '客户分层'])['count'].sum().reset_index(name='客户数')
             full_r_idx = pd.MultiIndex.from_product([all_f, seg_order], names=['r_score', '客户分层'])
             r_seg = r_seg.set_index(['r_score', '客户分层']).reindex(full_r_idx).reset_index()
             r_seg['客户数'] = r_seg['客户数'].fillna(0).astype(int)
@@ -749,14 +685,19 @@ elif page == "RFM 客户分层":
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     with tab3:
         # ── 分层选择器（仅显示有数据的分群）──
-        seg_counts = rfm['客户分层'].astype(str).value_counts()
+        seg_counts = segments['count']
         active_segments = [s for s in seg_order if seg_counts.get(s, 0) > 0]
         seg_options = [f"{s} ({seg_counts.get(s, 0):,}人)" for s in active_segments]
         sel_label = st.selectbox("选择查看的客户分层", options=seg_options, key="insight_seg")
         sel_segment = sel_label.split(" (")[0]
 
-        seg_users = rfm[rfm['客户分层'].astype(str) == sel_segment].copy()
-        seg_count = len(seg_users)
+        seg_info = segments.loc[sel_segment]
+        seg_count = int(seg_info['count'])
+        try:
+            segment_data = _bi_client().fetch_rfm_dashboard({**rfm_params, "segment": sel_segment})
+        except BiApiError as exc:
+            _show_data_error(exc)
+        seg_users = pd.DataFrame(segment_data["members"]).rename(columns={"user_name": "用户名"})
 
         if seg_count == 0:
             st.info("该分层暂无客户数据，请调整筛选条件。")
@@ -767,32 +708,25 @@ elif page == "RFM 客户分层":
             c1, c2, c3, c4, c5 = st.columns(5)
             c1.metric("客户数", f"{seg_count:,}")
             c2.metric("占总客户", f"{seg_count/total_users*100:.1f}%")
-            seg_gmv = seg_users['monetary'].sum()
+            seg_gmv = seg_info['gmv']
             c3.metric("贡献GMV", f"{seg_gmv:,.0f} 元")
-            c4.metric("人均消费", f"{seg_users['monetary'].mean():,.0f} 元")
-            c5.metric("人均频次", f"{seg_users['frequency'].mean():.1f}次")
+            c4.metric("人均消费", f"{seg_info['gmv'] / seg_count:,.0f} 元")
+            c5.metric("人均频次", f"{seg_info['frequency']:.1f}次")
 
             c6, c7, c8, c9, c10 = st.columns(5)
-            c6.metric("平均R评分", f"{seg_users['r_score'].mean():.1f}")
-            c7.metric("平均F评分", f"{seg_users['f_score'].mean():.1f}")
-            c8.metric("平均M评分", f"{seg_users['m_score'].mean():.1f}")
-            c9.metric("平均消费间隔", f"{seg_users['recency_days'].mean():.0f}天")
-            repurchase_rate = (seg_users['frequency'] >= 2).mean() * 100
+            c6.metric("平均R评分", f"{seg_info['r_score']:.1f}")
+            c7.metric("平均F评分", f"{seg_info['f_score']:.1f}")
+            c8.metric("平均M评分", f"{seg_info['m_score']:.1f}")
+            c9.metric("平均消费间隔", f"{seg_info['recency']:.0f}天")
+            repurchase_rate = seg_info['repurchase'] * 100
             c10.metric("复购率", f"{repurchase_rate:.1f}%")
 
             st.markdown("---")
 
             # ── 行为趋势（按月聚合） ──
             st.markdown("##### 月度趋势")
-            if '下单时间' in paid_df.columns:
-                seg_orders = paid_df[paid_df['用户名'].isin(seg_users['用户名'])].copy()
-                seg_orders['月份'] = seg_orders['下单时间'].dt.to_period('M').astype(str)
-                monthly = seg_orders.groupby('月份').agg(
-                    GMV=('付款金额', 'sum'),
-                    订单数=('订单号', 'nunique'),
-                    活跃人数=('用户名', 'nunique'),
-                ).reset_index()
-
+            if segment_data["monthly"]:
+                monthly = pd.DataFrame(segment_data["monthly"])
                 fig_trend = go.Figure()
                 fig_trend.add_trace(go.Bar(
                     x=monthly['月份'], y=monthly['GMV'],
