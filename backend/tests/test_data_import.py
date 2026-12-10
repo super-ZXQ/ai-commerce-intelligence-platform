@@ -236,6 +236,14 @@ async def test_upload_validates_conflict_and_invalid_rows(importer_client: Async
     assert page["total"] == 1
     assert page["items"][0]["error_code"] == "INVALID_DATETIME"
 
+    # 超限的 page_size 必须被拒绝（422），不能变成一次性拉全表。
+    oversized = await importer_client.get(
+        f"/api/data-import/runs/{run_id}/rows",
+        params={"status": "invalid", "page": 1, "page_size": 5000},
+    )
+    assert oversized.status_code == 422, oversized.text
+    assert oversized.json()["detail"]["error_code"] == "IMPORT_INVALID_PAGE_SIZE"
+
 
 @pytest.mark.asyncio
 async def test_upload_xlsx_streaming_path(importer_client: AsyncClient, cleanup_runs):
