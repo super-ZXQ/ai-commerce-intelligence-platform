@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NoReturn
@@ -120,6 +121,8 @@ async def upload_import_file(
         headers = await asyncio.to_thread(service.read_headers, temp_path, source_type)
         mapping = service.build_column_mapping(headers)
         options = {"conflict_policy": conflict_policy, **mapping}
+        if os.environ.get("IMPORT_SPOOL_DIR"):
+            options["spool_file"] = temp_path.name
 
         # 新建导入前顺手回收过期暂存行/历史；失败只记录告警，不能阻塞本次上传。
         try:
@@ -164,7 +167,8 @@ async def upload_import_file(
             detail={"error_code": "IMPORT_UPLOAD_FAILED", "message": "上传失败，请稍后重试"},
         ) from exc
 
-    background_tasks.add_task(service.validate_import_run, run.id, str(temp_path))
+    if not os.environ.get("IMPORT_SPOOL_DIR"):
+        background_tasks.add_task(service.validate_import_run, run.id, str(temp_path))
     return service.build_run_status(run)
 
 
@@ -314,7 +318,7 @@ async def execute_import_run(
         )
     except service.ImportFileError as exc:
         _raise(exc)
-    if should_schedule:
+    if should_schedule and not os.environ.get("IMPORT_SPOOL_DIR"):
         # 执行时间可能远超前台请求；放到后台任务里，避免阻塞响应。
         background_tasks.add_task(service.execute_import_run, run.id)
     return service.build_run_status(run)

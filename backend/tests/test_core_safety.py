@@ -434,6 +434,79 @@ async def test_cached_function_without_return_annotation(monkeypatch):
     assert calls == 1
 
 
+class _ExpiringRedis(_FakeRedis):
+    """按调用顺序模拟键在「存在性检查」与「实际取值」之间过期。
+
+    真实的读取顺序（与 60 RPS 峰值日志一致）：
+      1) 装饰器外层 get()      -> None（未命中，进入防击穿锁）
+      2) _cache_contains()     -> 看到键仍然存在
+      3) 锁内 get()            -> None（恰好在此刻过期）
+    修复前三步之后把 None 交给 Pydantic，抛 ValidationError 变成 500。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.sequence = [None, '{"stale": true}', None]
+        self.cursor = 0
+
+    async def get(self, key):
+        value = self.sequence[min(self.cursor, len(self.sequence) - 1)]
+        self.cursor += 1
+        return value
+
+
+@pytest.mark.asyncio
+async def test_cache_none_between_check_and_read_recomputes(monkeypatch):
+    fake = _ExpiringRedis()
+    monkeypatch.setattr(cache, "_redis_client", fake)
+    monkeypatch.setattr(cache, "_redis_available", True)
+    cache._memory_cache.clear()
+
+    calls = 0
+
+    @cache.cached(ttl=60)
+    async def get_overview() -> SalesOverviewResponse:
+        nonlocal calls
+        calls += 1
+        return SalesOverviewResponse(
+            total_sales=100,
+            total_orders=2,
+            avg_order_value=50,
+            total_users=2,
+            refund_rate=0,
+            total_refund_amount=0,
+        )
+
+    result = await get_overview()
+
+    # 键在检查与读取之间失效时必须重新计算，而不是把 None 送进 Pydantic。
+    assert calls == 1
+    assert isinstance(result, SalesOverviewResponse)
+    assert result.total_sales == 100
+    assert fake.cursor == 3  # 外层 get / 存在性检查 / 锁内 get
+
+
+@pytest.mark.asyncio
+async def test_cached_none_still_single_flights_for_unannotated(monkeypatch):
+    """无返回注解的函数缓存 None 仍应命中，不能退化成每次都重算。"""
+    fake = _FakeRedis()
+    monkeypatch.setattr(cache, "_redis_client", fake)
+    monkeypatch.setattr(cache, "_redis_available", True)
+    cache._memory_cache.clear()
+
+    calls = 0
+
+    @cache.cached(ttl=60)
+    async def lookup():
+        nonlocal calls
+        calls += 1
+        return None
+
+    assert await lookup() is None
+    assert await lookup() is None
+    assert calls == 1
+
+
 class _FakeVersionSession:
     def __init__(self, version: int | None):
         self.version = version

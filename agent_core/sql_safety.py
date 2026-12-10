@@ -72,6 +72,7 @@ def validate_and_limit_sql(
     max_joins: int = 3,
     *,
     exclude_cancelled_orders: bool = False,
+    orders_projection: tuple[str, ...] | None = None,
 ) -> str:
     """校验只读性并改写 LIMIT；JOIN 数量超限一律拒绝。
 
@@ -131,7 +132,9 @@ def validate_and_limit_sql(
     if table_names - allowed_names:
         raise SQLValidationError("查询访问了未授权的数据表")
 
-    if exclude_cancelled_orders:
+    if orders_projection is not None and expression.find(exp.Placeholder) is not None:
+        raise SQLValidationError("匿名查询不支持外部绑定参数")
+    if exclude_cancelled_orders or orders_projection is not None:
         for table in tables:
             if table.name.lower() != "orders":
                 continue
@@ -139,9 +142,19 @@ def validate_and_limit_sql(
             alias = table.args.get("alias") or exp.TableAlias(this=table.this.copy())
             source = table.copy()
             source.set("alias", None)
-            filtered = exp.select("*").from_(source).where(exp.NEQ(
-                this=exp.column("order_status"), expression=exp.Literal.string("CANCELLED"),
-            ))
+            fields = ["*"]
+            if orders_projection is not None:
+                fields = [exp.column(name) for name in orders_projection]
+                # 在数据源投影中匿名化，保留同一用户名的去重与分组语义。
+                digest = exp.func("SHA2", exp.func(
+                    "CONCAT", exp.Placeholder(this="bi_pii_pepper"), exp.column("user_name"),
+                ), exp.Literal.number(256))
+                fields.append(exp.alias_(digest, "user_name"))
+            filtered = exp.select(*fields).from_(source)
+            if exclude_cancelled_orders:
+                filtered = filtered.where(exp.NEQ(
+                    this=exp.column("order_status"), expression=exp.Literal.string("CANCELLED"),
+                ))
             table.replace(exp.Subquery(this=filtered, alias=alias.copy()))
 
     limit = expression.args.get("limit")

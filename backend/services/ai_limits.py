@@ -10,16 +10,22 @@ import asyncio
 import hashlib
 import logging
 import weakref
+from contextvars import ContextVar
+from uuid import uuid4
+
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import get_settings
 from backend.models.database_models import AIQueryAudit
 from backend.utils.text_cleaner import sanitize_error
+from backend.utils.shared_limits import _AI_ADMIT
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -112,7 +118,7 @@ async def ai_execution_slot(principal_name: str, auth_db: AsyncSession):
     try:
         yield slot
     finally:
-        slot.release()
+        await release_ai_slot(slot)
 
 
 class AISlot:
@@ -131,7 +137,88 @@ class AISlot:
         _leave_inflight(self.principal_name)
 
 
-async def acquire_ai_slot(principal_name: str, auth_db: AsyncSession) -> AISlot:
+ai_control: ContextVar[Redis | None] = ContextVar("ai_control", default=None)
+
+
+class SharedAISlot:
+    def __init__(self, client: Redis, principal: str):
+        self.client = client
+        self.member = uuid4().hex
+        self.keys = (f"commerce:ai:user:{principal}", "commerce:ai:active", "commerce:ai:waiting")
+
+    async def release(self) -> None:
+        try:
+            async with self.client.pipeline(transaction=True) as pipe:
+                for key in self.keys:
+                    pipe.zrem(key, self.member)
+                await pipe.execute()
+        except RedisError:
+            logger.warning("AI 并发槽位暂时无法释放，将在租约到期后回收")
+
+
+async def release_ai_slot(slot) -> None:
+    if isinstance(slot, SharedAISlot):
+        await slot.release()
+    else:
+        slot.release()
+
+
+async def _reserve_daily_quota(session: AsyncSession, principal: str) -> None:
+    day = _utc_day_start()
+    values = {"principal": principal, "day": day, "limit": settings.ai_daily_request_limit}
+    await session.execute(text("""
+        INSERT INTO ai_daily_usage (principal_name, usage_date, used_count)
+        VALUES (:principal, :day, 0)
+        ON DUPLICATE KEY UPDATE used_count = used_count
+    """), values)
+    # 用已有审计初始化迁移当天的额度，之后仅靠计数行锁准入。
+    if not await session.scalar(text("""
+        SELECT initialized FROM ai_daily_usage WHERE principal_name=:principal AND usage_date=:day
+    """), values):
+        values["used"] = await daily_quota_used(session, principal)
+        await session.execute(text("""
+            UPDATE ai_daily_usage SET used_count=:used, initialized=1
+            WHERE principal_name=:principal AND usage_date=:day
+        """), values)
+    result = await session.execute(text("""
+        UPDATE ai_daily_usage SET used_count = used_count + 1
+        WHERE principal_name=:principal AND usage_date=:day AND used_count < :limit
+    """), values)
+    await session.commit()
+    if result.rowcount != 1:
+        raise AIDailyQuotaExceeded("今日 AI 查询额度已用完，请明日再试")
+
+
+async def _acquire_shared_slot(client: Redis, principal: str, session: AsyncSession) -> SharedAISlot:
+    slot = SharedAISlot(client, principal)
+    try:
+        async with asyncio.timeout(settings.ai_queue_timeout_seconds):
+            while True:
+                result = await client.eval(
+                    _AI_ADMIT, len(slot.keys), *slot.keys, slot.member,
+                    settings.ai_max_inflight_per_user, settings.ai_max_concurrency, 32,
+                    int((settings.ai_query_timeout_seconds + settings.ai_queue_timeout_seconds + 30) * 1000),
+                )
+                if result == 1:
+                    break
+                if result == -1:
+                    raise AIInflightExceeded("当前账号已有 AI 查询在运行，请等待完成后再试")
+                if result == -2:
+                    raise AIQueueTimeout("AI 队列已满，请稍后重试")
+                await asyncio.sleep(0.15)
+        await _reserve_daily_quota(session, principal)
+    except (TimeoutError, RedisError) as exc:
+        await slot.release()
+        raise AIQueueTimeout("AI 服务繁忙，请稍后重试") from exc
+    except BaseException:
+        await slot.release()
+        raise
+    return slot
+
+
+async def acquire_ai_slot(principal_name: str, auth_db: AsyncSession) -> AISlot | SharedAISlot:
+    if (client := ai_control.get()) is not None:
+        return await _acquire_shared_slot(client, principal_name, auth_db)
     await ensure_quota(auth_db, principal_name)
     _enter_inflight(principal_name)
     semaphore = _global_semaphore()

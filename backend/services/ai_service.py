@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import logging
+import os
 from collections import OrderedDict
 from collections.abc import Callable
 from datetime import date, datetime
@@ -30,6 +31,7 @@ from agent_core.sql_safety import DEFAULT_MAX_ROWS, dialect_from_url
 from backend.config import get_settings
 from backend.models.schemas import AIQueryResponse, AgentUsage
 from backend.services import episode_memory_service, memory_service
+from backend.utils.logging_config import current_request_id
 from backend.utils.sql_guard import guard_read_only_engine, is_read_only_sql
 from backend.utils.text_cleaner import sanitize_error
 
@@ -72,7 +74,7 @@ def _json_safe_value(value):
     return value
 
 
-def _execute_query_with_columns(sql: str) -> list[dict]:
+def _execute_query_with_columns(sql: str, params: dict | None = None) -> list[dict]:
     """执行只读 SQL，并直接使用数据库返回的列名映射结果。
 
     不再从 SELECT 文本中按逗号猜测列名；CASE、ROUND 等复杂表达式内部
@@ -84,9 +86,12 @@ def _execute_query_with_columns(sql: str) -> list[dict]:
     with _get_sync_engine().connect() as connection:
         # yield_per 会启用服务端游标，避免 LIMIT 失效时把全表拉进内存；
         # 同时仍设置硬上限，AST 改写与执行层形成双保险。
+        statement = text(sql)
+        if params:
+            statement = statement.bindparams(**params)
         result = connection.execution_options(
             yield_per=DEFAULT_MAX_ROWS + 1
-        ).execute(text(sql))
+        ).execute(statement)
         rows = []
         for row in result.mappings():
             if len(rows) >= DEFAULT_MAX_ROWS:
@@ -107,6 +112,7 @@ def _get_sync_engine() -> Engine:
     engine = create_engine(
         settings.ai_database_url,
         pool_pre_ping=True,
+        hide_parameters=True,
         pool_size=3,
         max_overflow=2,
         pool_recycle=3600,
@@ -149,6 +155,14 @@ def _probe_database() -> dict:
 
 async def database_status() -> dict:
     """AI 查询所用只读连接的可用性，供前端状态条展示。"""
+    if os.environ.get("COMMERCE_SERVICE_ROLE") == "ai":
+        import httpx
+
+        try:
+            await _runtime_schema()
+            return {"ok": True, "dialect": "mysql"}
+        except httpx.HTTPError:
+            return {"ok": False, "dialect": "mysql", "error": "OrderServiceUnavailable"}
     return await asyncio.to_thread(_probe_database)
 
 
@@ -162,6 +176,11 @@ async def pop_last_conversation_turn(
 
 
 async def _runtime_schema() -> str:
+    if os.environ.get("COMMERCE_SERVICE_ROLE") == "ai":
+        from backend.service_app import order_data_request
+
+        result = await order_data_request("GET", "schema")
+        return result["schema"]
     return await asyncio.to_thread(describe_table, _get_sync_engine(), "orders")
 
 
@@ -181,9 +200,16 @@ async def _runtime_write_episode(turn: EpisodeTurn) -> bool:
     return await episode_memory_service.save_episode(turn)
 
 
-async def _runtime_execute(sql: str) -> list[dict]:
+async def _runtime_execute(sql: str, params: dict | None = None) -> list[dict]:
+    if os.environ.get("COMMERCE_SERVICE_ROLE") == "ai":
+        from backend.service_app import order_data_request
+
+        result = await order_data_request("POST", "query", json={"sql": sql})
+        return result["rows"]
     # AST 层之后仍保留执行器黑名单与数据库只读账户两层防护。
-    return await asyncio.to_thread(_execute_query_with_columns, sql)
+    if params is None:
+        return await asyncio.to_thread(_execute_query_with_columns, sql)
+    return await asyncio.to_thread(_execute_query_with_columns, sql, params)
 
 
 def _prompt_masking_key() -> bytes:
@@ -413,7 +439,9 @@ async def process_natural_language_query(
     """非流式入口；配额、并发与审计由路由层统一执行。"""
     runtime = _runtime_for(config)
     with masking_scope(_prompt_masking_key()) as masker:
-        state = await runtime.invoke(query, owner=owner, thread_id=thread_id)
+        trace_id = current_request_id()
+        trace = {"request_id": trace_id} if trace_id != "-" else {}
+        state = await runtime.invoke(query, owner=owner, thread_id=thread_id, **trace)
         return _state_to_response(state, masker)
 
 
@@ -429,12 +457,15 @@ async def stream_natural_language_query(
     """流式入口：步骤与 token 经回调下发，返回值与非流式完全一致。"""
     runtime = _runtime_for(config)
     with masking_scope(_prompt_masking_key()) as masker:
+        trace_id = current_request_id()
+        trace = {"request_id": trace_id} if trace_id != "-" else {}
         state = await runtime.astream(
             query,
             owner=owner,
             thread_id=thread_id,
             on_step=on_step,
             on_token=on_token,
+            **trace,
         )
         return _state_to_response(state, masker)
 

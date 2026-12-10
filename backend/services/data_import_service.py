@@ -1119,7 +1119,7 @@ async def build_row_page(
 
 def create_temp_upload(suffix: str) -> Path:
     """创建 0600 临时文件；调用方负责在校验结束或异常路径删除。"""
-    descriptor, name = tempfile.mkstemp(prefix="ea-import-", suffix=suffix)
+    descriptor, name = tempfile.mkstemp(prefix="ea-import-", suffix=suffix, dir=os.environ.get("IMPORT_SPOOL_DIR"))
     os.close(descriptor)
     return Path(name)
 
@@ -1211,6 +1211,30 @@ async def request_execution(
     is_admin: bool,
 ) -> tuple[DataImportRun, bool]:
     """校验确认令牌并原子抢占 running；返回 (运行记录, 是否需要调度执行)。"""
+    if not os.environ.get("IMPORT_SPOOL_DIR"):
+        return await _request_execution(db, run_id, confirm_token, principal_name, is_admin=is_admin)
+
+    # 提交确认与任务认领跨 HTTP 副本互斥。工作进程用独立的执行锁。
+    lock = "ea_import_enqueue"
+    async with import_engine.connect() as guard:
+        acquired = await guard.scalar(text("SELECT GET_LOCK(:name, 2)"), {"name": lock})
+        if acquired != 1:
+            raise ImportFileError("IMPORT_CONCURRENCY_CONFLICT", "已有导入正在提交，请稍后再试", http_status=409)
+        try:
+            return await _request_execution(db, run_id, confirm_token, principal_name, is_admin=is_admin)
+        finally:
+            await guard.scalar(text("SELECT RELEASE_LOCK(:name)"), {"name": lock})
+
+
+async def _request_execution(
+    db: AsyncSession,
+    run_id: int,
+    confirm_token: str,
+    principal_name: str,
+    *,
+    is_admin: bool,
+) -> tuple[DataImportRun, bool]:
+    """校验确认令牌并原子抢占 running；返回 (运行记录, 是否需要调度执行)。"""
     run = await load_run(db, run_id)
     assert_run_owner(run, principal_name, is_admin)
     if run.status in (RUN_RUNNING, RUN_COMPLETED):
@@ -1236,6 +1260,13 @@ async def request_execution(
             "已有导入正在执行，请稍后再试",
             http_status=409,
         )
+
+    if os.environ.get("IMPORT_SPOOL_DIR"):
+        pending = await db.scalar(select(DataImportRun.id).where(
+            DataImportRun.status == RUN_RUNNING, DataImportRun.id != run_id,
+        ).limit(1))
+        if pending is not None:
+            raise ImportFileError("IMPORT_CONCURRENCY_CONFLICT", "已有导入正在执行，请稍后再试", http_status=409)
 
     now = _utc_now_naive()
     claimed = await db.execute(
@@ -1657,7 +1688,8 @@ async def _execute_run(db: AsyncSession, run: DataImportRun) -> None:
     await db.execute(
         update(DataImportRun)
         .where(DataImportRun.id == run.id)
-        .values(data_version_before=before, heartbeat_at=_utc_now_naive())
+        .values(data_version_before=func.coalesce(DataImportRun.data_version_before, before),
+                heartbeat_at=_utc_now_naive())
     )
     await db.commit()
 

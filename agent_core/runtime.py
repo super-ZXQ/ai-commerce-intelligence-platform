@@ -634,10 +634,13 @@ class AgentRuntime:
             )
         }
 
-    async def invoke(self, query: str, *, owner: str = "anonymous", thread_id: str | None = None) -> RuntimeState:
+    async def invoke(
+        self, query: str, *, owner: str = "anonymous", thread_id: str | None = None,
+        request_id: str | None = None,
+    ) -> RuntimeState:
         return await self._graph.ainvoke(
             {
-                "query": query.strip(), "owner": owner, "request_id": str(uuid4()),
+                "query": query.strip(), "owner": owner, "request_id": request_id or str(uuid4()),
                 "thread_id": thread_id or str(uuid4()), "steps": [], "retry_count": 0,
                 "sources": [], "rows": [], "started_at": time.perf_counter(),
             }
@@ -649,6 +652,7 @@ class AgentRuntime:
         *,
         owner: str = "anonymous",
         thread_id: str | None = None,
+        request_id: str | None = None,
         on_step: Callable[[dict[str, Any]], None] | None = None,
         on_token: Callable[[str], None] | None = None,
     ) -> RuntimeState:
@@ -661,7 +665,7 @@ class AgentRuntime:
         hook_token = set_token_hook(on_token) if on_token is not None else None
         try:
             state: RuntimeState = {
-                "query": query.strip(), "owner": owner, "request_id": str(uuid4()),
+                "query": query.strip(), "owner": owner, "request_id": request_id or str(uuid4()),
                 "thread_id": thread_id or str(uuid4()), "steps": [], "retry_count": 0,
                 "sources": [], "rows": [], "started_at": time.perf_counter(),
             }

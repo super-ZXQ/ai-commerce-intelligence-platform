@@ -18,6 +18,8 @@ import logging
 import secrets
 from datetime import UTC, datetime, timedelta
 
+import asyncio
+
 import bcrypt
 import jwt
 from fastapi import Depends, HTTPException, Request
@@ -265,9 +267,9 @@ async def authenticate_user(
     ).scalar_one_or_none()
     if user is None or not bool(user.is_active):
         # 仍执行一次真实 bcrypt 校验，避免“用户不存在”响应明显更快。
-        verify_password(password, _DUMMY_PASSWORD_HASH)
+        await asyncio.to_thread(verify_password, password, _DUMMY_PASSWORD_HASH)
         return None
-    if not verify_password(password, user.password_hash):
+    if not await asyncio.to_thread(verify_password, password, user.password_hash):
         return None
     return user
 

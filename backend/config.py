@@ -195,13 +195,14 @@ class Settings(BaseSettings):
             raise ValueError("LLM_MODE 只能是 managed 或 byok")
         if self.allow_byok and not self.llm_allowed_hosts:
             raise ValueError("启用 BYOK 时必须配置 LLM_PROVIDER_ALLOWLIST")
-        if not self.jwt_secret:
+        local_identity = os.environ.get("COMMERCE_SERVICE_ROLE") not in {"commerce", "ai", "portal"}
+        if local_identity and not self.jwt_secret:
             if self.debug:
                 self.jwt_secret = _DEV_JWT_PLACEHOLDER
                 logger.warning("⚠️ JWT_SECRET 未设置，使用开发模式默认密钥，请勿用于生产环境！")
             else:
                 raise ValueError("生产环境必须设置 JWT_SECRET 环境变量！")
-        if not self.admin_password:
+        if local_identity and not self.admin_password:
             if self.debug:
                 self.admin_password = "admin123"
                 logger.warning("开发模式未设置 ADMIN_PASSWORD，使用本地默认密码")
@@ -281,7 +282,7 @@ class Settings(BaseSettings):
             base_host = (urlparse(self.llm_base_url).hostname or "").lower().rstrip(".")
             if base_host not in self.llm_allowed_hosts:
                 raise ValueError("LLM_BASE_URL 的主机必须在 LLM_PROVIDER_ALLOWLIST 中")
-        if not self.debug:
+        if local_identity and not self.debug:
             if self.jwt_secret in _INSECURE_JWT_SECRETS or len(self.jwt_secret) < 32:
                 raise ValueError("生产环境 JWT_SECRET 至少需要 32 位且不能使用示例值！")
             if (

@@ -285,7 +285,10 @@ async def _handle_request(
     start = time.time()
 
     # CORS 预检请求不占用限流配额，避免浏览器每次跨域调用都被计数
-    if request.method == "OPTIONS" or request.url.path in _SKIP_RATE_LIMIT_PATHS:
+    if (
+        request.method == "OPTIONS" or request.url.path in _SKIP_RATE_LIMIT_PATHS
+        or request.url.path.startswith("/internal/")
+    ):
         response = await call_next(request)
         duration = (time.time() - start) * 1000
         response.headers["X-Request-ID"] = request_id
@@ -294,14 +297,18 @@ async def _handle_request(
         return response
 
     try:
-        limit_info = check_rate_limit(
-            request,
-            trust_proxy_headers=settings.trust_proxy_headers,
-        )
+        shared = getattr(request.app.state, "shared_limits", None)
+        if shared is None:
+            limit_info = check_rate_limit(request, trust_proxy_headers=settings.trust_proxy_headers)
+        else:
+            limit_info = await shared.ip(request, settings.trust_proxy_headers)
     except HTTPException as exc:
         response = JSONResponse(
-            status_code=429,
-            content={"error_code": "RATE_LIMITED", "message": str(exc.detail)},
+            status_code=exc.status_code,
+            content={
+                "error_code": "RATE_LIMITED" if exc.status_code == 429 else "RATE_LIMIT_UNAVAILABLE",
+                "message": str(exc.detail),
+            },
             headers=exc.headers,
         )
         response.headers["X-Request-ID"] = request_id
@@ -402,8 +409,16 @@ async def _scoped_page(
     token = request.cookies.get(settings.auth_cookie_name, "").strip()
     principal = None
     if token:
-        async with auth_session_factory() as auth_db:
-            principal = await load_principal_from_token(auth_db, token)
+        delegate = getattr(request.app.state, "page_principal", None)
+        if delegate is None:
+            async with auth_session_factory() as auth_db:
+                principal = await load_principal_from_token(auth_db, token)
+        else:
+            try:
+                principal = await delegate(request)
+            except HTTPException as exc:
+                if exc.status_code != 401:
+                    raise
     if principal is None:
         return RedirectResponse(f"/login?next={next_path}", status_code=303)
     if not principal.has_scope(scope):

@@ -103,10 +103,17 @@ async def login(
     """
     # 同账号+同 IP 连续失败会进入 5 分钟锁定，成功登录后清零。
     ip = client_ip(request)
-    check_login_lock(credentials.username, ip)
+    shared = getattr(request.app.state, "shared_limits", None)
+    if shared is None:
+        check_login_lock(credentials.username, ip)
+    else:
+        await shared.check_login(credentials.username, ip)
     user = await authenticate_user(auth_db, credentials.username, credentials.password)
     if user is None:
-        record_login_failure(credentials.username, ip)
+        if shared is None:
+            record_login_failure(credentials.username, ip)
+        else:
+            await shared.record_login(credentials.username, ip, success=False)
         await record_auth_audit(
             auth_db,
             principal_type="user",
@@ -119,7 +126,10 @@ async def login(
         logger.warning("登录失败: 用户 %s", credentials.username)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 
-    clear_login_failures(credentials.username, ip)
+    if shared is None:
+        clear_login_failures(credentials.username, ip)
+    else:
+        await shared.record_login(credentials.username, ip, success=True)
     access_token = create_access_token(
         user.username,
         role=user.role,

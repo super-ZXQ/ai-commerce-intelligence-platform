@@ -25,6 +25,7 @@ from backend.services.ai_limits import (
     acquire_ai_slot,
     ai_execution_slot,
     audit_ai_query,
+    release_ai_slot,
     usage_fields,
 )
 from backend.utils.auth import (
@@ -444,7 +445,7 @@ async def stream_natural_language_query(
             queue.put_nowait(_stream_error(exc))
             await _write_audit("error", response, type(exc).__name__)
         finally:
-            slot.release()
+            await release_ai_slot(slot)
             queue.put_nowait(None)
 
     task = asyncio.create_task(_producer())
@@ -517,7 +518,7 @@ async def test_model_connection(
         ok = False
         error_category = type(exc).__name__
     finally:
-        slot.release()
+        await release_ai_slot(slot)
 
     await audit_ai_query(
         auth_db,

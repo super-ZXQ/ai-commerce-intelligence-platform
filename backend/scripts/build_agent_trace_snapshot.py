@@ -1,4 +1,4 @@
-"""从评测记录生成首页回放，缺少实测的历史案例保留说明。"""
+"""从评测记录生成首页回放和单文件面试演示的数据。"""
 import json
 from pathlib import Path
 
@@ -7,6 +7,7 @@ EVAL = ROOT / "docs" / "evaluation" / "glm-4-flash-250414.json"
 WORKFLOW_EVAL = ROOT / "docs" / "evaluation" / "ai-workflow-mysql-deepseek.json"
 AGENT_CASES = ROOT / "agent_core" / "eval" / "agent_cases.jsonl"
 OUT_DIR = ROOT / "backend" / "static" / "data"
+INTERVIEW_DEMO = OUT_DIR.parent / "interview-demo.html"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -48,6 +49,38 @@ def _refund_replay(report: dict) -> dict:
         "latency": usage["latency_ms"], "tokens": usage["total_tokens"], "attempts": None,
         "answer": case["answer"], "evidence": evidence,
     }
+
+
+def _sync_interview_demo(report: dict) -> None:
+    """嵌入三个真实样本，让 HTML 可直接离线打开。"""
+    evidence_keys = {
+        "refund-breakdown": ("analysis_evidence",),
+        "order-count": ("sql", "result"),
+        "refuse-write": (),
+    }
+    cases = {case["id"]: case for case in report["cases"]}
+    data = {
+        "model": report["model"],
+        "run_at": report["run_at_utc"],
+        "rows": report["fixture"]["rows"],
+        "endpoint": report["fixture"]["endpoint"],
+        "summary": report["summary"],
+        "cases": {
+            case_id: {
+                key: cases[case_id][key]
+                for key in ("query", "intent", "answer", "steps", *extra)
+            }
+            for case_id, extra in evidence_keys.items()
+        },
+    }
+    # 转义左尖括号，评测中的文本不能提前闭合 JSON script 元素。
+    payload = json.dumps(data, ensure_ascii=False, indent=2).replace("<", r"\u003c")
+    content = INTERVIEW_DEMO.read_text(encoding="utf-8")
+    start, opening, body = content.partition('<script type="application/json" id="demo-evidence">\n')
+    _, closing, end = body.partition("\n  </script>")
+    if not opening or not closing:
+        raise ValueError("面试演示缺少评测数据容器")
+    INTERVIEW_DEMO.write_text(start + opening + payload + closing + end, encoding="utf-8")
 
 
 def main():
@@ -215,9 +248,11 @@ def main():
     lite_path = OUT_DIR / "agent-trace-snapshot.lite.json"
     full_path.write_text(json.dumps(full, ensure_ascii=False, indent=2), encoding="utf-8")
     lite_path.write_text(json.dumps(lite, ensure_ascii=False, indent=2), encoding="utf-8")
+    _sync_interview_demo(workflow_doc)
 
     print(f"full : {full_path.relative_to(ROOT)} ({full_path.stat().st_size}B, {len(queries)} queries)")
     print(f"lite : {lite_path.relative_to(ROOT)} ({lite_path.stat().st_size}B, {len(lite['queries'])} queries)")
+    print(f"demo : {INTERVIEW_DEMO.relative_to(ROOT)} ({INTERVIEW_DEMO.stat().st_size}B)")
     print(f"agent cases by intent: {full['routingCorpus']['byExpectedIntent']}")
 
 
