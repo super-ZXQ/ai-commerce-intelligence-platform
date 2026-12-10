@@ -125,6 +125,12 @@ jobs:
           # 密码；该赋值的作用是让 identity-api 通过生产配置校验。
           export ADMIN_PASSWORD="$(docker compose exec -T identity-api python -c 'import bcrypt; print(bcrypt.hashpw(b"ci-test-admin", bcrypt.gensalt()).decode())')"
           docker compose up -d --wait --scale identity-api=2 --scale commerce-api=2 --scale ai-api=2 --scale streamlit=2
+          # 本步会用 model.yml 重建 ai-api，容器 IP 随之改变。nginx 的 resolver
+          # 有效期是 10s，在重新解析前仍会把请求打到旧 IP，表现为
+          # "connect() failed (111: Connection refused)" 与随后的 404。
+          # 重载让上游立即重新解析，避免紧随其后的检查撞上这个时间窗。
+          docker compose exec -T nginx nginx -s reload
+          sleep 5
           umask 077
           docker compose exec -T -e EA_TEST_SEED=isolated identity-api python - < load/services_seed.py > "$RUNNER_TEMP/actors.json"
           python - <<'PY'
