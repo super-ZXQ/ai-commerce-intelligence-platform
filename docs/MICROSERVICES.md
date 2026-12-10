@@ -120,23 +120,40 @@ docker compose -f docker-compose.yml -f docker-compose.services.yml --profile da
 - 峰值问题已闭环：三个 5xx 分别定位到缓存过期竞态（两个 500）和 keepalive 超时不对齐（502），修复后两档负载共 30,600 请求零 5xx。详见"峰值问题的定位与修复"。
 - 两档验收均在同一最终镜像上通过：30 RPS × 15 分钟与 60 RPS × 1 分钟，常见接口 P95 全部低于门槛，失败率为 0%。
 - Ruff、后端 459 项用例（456 通过、3 项按环境跳过）、AI 助手 89 项用例、Compose（HTTP/TLS）与 Nginx 语法检查全部通过；新增 `test_uvicorn_keep_alive_outlives_nginx_upstream_pool` 锁定长连接契约。
-- 本轮修复已通过 PR #11 提交，GitHub Actions 三个工作流（CI、Docker Compose Smoke、Release Docker Images）共 12 项检查全部 success，含一次真实的全栈冷启动。
+- 本轮修复已通过 PR #11 提交，在 `1546d01` 上 13 项必需检查全部 success，含微服务双副本 Smoke 与基础栈冷启动各一次（覆盖范围见下节）。
 
 ### 隔离验收环境
 
 隔离栈名为 `ea-services-check`，网关绑定 `127.0.0.1:18089`。本机的 `/tmp/ai-commerce-services-test-env` 一行路径指向临时验收目录中的环境文件。其同级有 `tuned.env`、`mock.model.yml`、测试令牌和原始 JSON 结果（`final-sustained.json`、`final-peak.json`、`final-websocket.json`、复现轮次 `repro-peak-*.json`）。凭据仅供隔离验收，交接时无需输出其内容。临时目录不存在时，按本文件新装流程重建，借助 `load/services_seed.py` 生成测试账号。
 
+### CI 覆盖范围：两套 Smoke 各管一段
+
+仓库有两套 Smoke，职责不同，不能互相替代：
+
+| | 基础栈 Smoke | 微服务双副本 Smoke |
+|---|---|---|
+| 工作流文件 | `.github/workflows/docker-smoke.yml` | `.github/workflows/services-smoke.yml` |
+| 加载的 Compose | 仅 `docker-compose.yml` | `docker-compose.yml` + `docker-compose.services.yml` |
+| 启动命令 | `docker compose up -d --build` | `--scale identity-api=2 --scale commerce-api=2 --scale ai-api=2` |
+| 服务形态 | 单实例 `backend` / `streamlit` / `ai-assistant` | 拆分的 `identity-api` / `commerce-api` / `ai-api`，各 2 副本 |
+| 覆盖内容 | 空卷迁移、初始化导入、基础页面与 API 可用性 | 网关路由与鉴权、三服务权限边界、`/internal` 不对外暴露、旧库切换与回滚、长连接契约 |
+| 验证不到 | 微服务拆分、多副本、内部凭据、服务间代理查询 | 空卷从零迁移的完整链路 |
+
+二者互补：基础栈 Smoke 证明"从空卷能跑起旧栈"，微服务双副本 Smoke 证明"拆分后的多副本形态在网关后行为正确"。
+
+本次 PR 在提交 `1546d01` 上两套 Smoke 均通过：
+
+| 检查 | 结论 | 运行链接 | 实测覆盖 |
+|---|---|---|---|
+| 微服务双副本 Smoke（job `gateway`） | success | `/actions/runs/48462779957` | `COMPOSE_FILE` 含 services 覆盖层；`identity-api`/`commerce-api`/`ai-api` 各 `-1`/`-2` 两个副本启动且无第 3 副本；长连接契约实测输出 `uvicorn timeout-keep-alive=75s, nginx keepalive_timeout=60s` |
+| 基础栈 Smoke（空卷全栈冷启动） | success | `/actions/runs/48456272625` | 单实例基础栈从空卷起栈、迁移、导入 |
+| CI（后端/AI 测试、CodeQL、供应链、语法） | success | `/actions/runs/48456272583` | 459 项后端用例、89 项 AI 用例 |
+| Release Docker Images | success | `/actions/runs/48456272607` | 三镜像构建 |
+
+PR #11 在 `1546d01` 上共 13 项必需检查全部 success。
+
 ### 仍有的差距
 
-1. **`services-smoke.yml` 尚未进入仓库，但 CI 已有实际运行记录。** 该工作流推送需 token 具备 `workflow` scope，当前账号只有 `gist`/`read:org`/`repo`，`git push` 与 `gh api` 均被拒，因此它仍只存在于本地。作为替代证据，本次修复的 PR 触发了仓库既有工作流并在同一镜像上全部通过（见下表）。补齐 scope 后单独提交即可取得该工作流的运行记录。
-
-   | 工作流 | 结论 | 耗时 | 链接 |
-   |---|---|---|---|
-   | CI（后端/AI 测试、CodeQL、供应链、语法） | success | 1m45s–2m30s | `/actions/runs/48456272583` |
-   | Docker Compose Smoke（空卷全栈冷启动） | success | 4m58s | `/actions/runs/48456272625` |
-   | Release Docker Images（三镜像构建） | success | 4m54s–7m43s | `/actions/runs/48456272607` |
-
-   PR：`https://github.com/super-ZXQ/ai-commerce-intelligence-platform/pull/11`（12/12 检查通过）。其中 Compose Smoke 实际启动了完整栈（Nginx + 认证/经营/AI 双副本），可直接验证 keepalive 改动未破坏部署。
-
+1. **完整容量验收尚未在 CI 中运行。** `services-smoke.yml` 的容量 job 只在 `workflow_dispatch` 触发，PR 事件下不执行；本文件的容量数据来自本机隔离栈，两者验证的是同一套脚本与镜像。合并后需手动触发一次，取 CI 环境的实测结果。
 2. **真实供应商并发未验收。** 容量测试用 `load/fake_model_entry.py` 以固定延迟替代外部模型，只验证了协议、并发槽位、额度与审计链路，真实 LLM 的延迟分布和限流行为需另行验收。
 3. **线上切换未演练。** 旧库切换与回滚在本机隔离环境验证过，生产数据量与停机窗口需要单独计划。
