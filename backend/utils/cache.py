@@ -64,7 +64,10 @@ async def init_redis(redis_url: str) -> bool:
         from redis.asyncio import from_url
 
         _redis_client = from_url(
-            redis_url, decode_responses=True, socket_connect_timeout=3, socket_timeout=3
+            redis_url, decode_responses=True, socket_connect_timeout=3, socket_timeout=3,
+            # 看板缓存在 BI 接口的必经路径上。redis-py 默认池上限只有 100，
+            # 低于峰值在途并发；打满后每次读取都要等连接归还，延迟会被放大。
+            max_connections=256,
         )
         await _redis_client.ping()
         _redis_available = True

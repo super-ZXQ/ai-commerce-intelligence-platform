@@ -414,3 +414,18 @@ class TestLoadAcceptanceGate:
         assert module.acceptance_passed(0.0005, slow, gate_latency=False) is True
         assert module.acceptance_passed(0.02, slow, gate_latency=False) is False
         assert module.acceptance_passed(0.02, {}, gate_latency=True) is False
+
+
+class TestRedisPoolHeadroom:
+    """Redis 连接池必须高于峰值在途并发，否则压力下会放大成全站不可用。"""
+
+    def test_control_client_declares_pool_headroom(self):
+        text = (_ROOT / "backend" / "service_app.py").read_text(encoding="utf-8")
+        # redis-py 的默认池上限是 100，低于压测允许的 200 路在途并发。
+        # 限流在每个已认证请求的必经路径上，打满后 MaxConnectionsError 会按
+        # fail-closed 把整站请求转成 503，把一次抖动放大成全站不可用。
+        assert "max_connections=256" in text
+
+    def test_cache_client_declares_pool_headroom(self):
+        text = (_ROOT / "backend" / "utils" / "cache.py").read_text(encoding="utf-8")
+        assert "max_connections=256" in text

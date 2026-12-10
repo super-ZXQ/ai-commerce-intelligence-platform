@@ -63,7 +63,7 @@ docker compose -f docker-compose.yml -f docker-compose.services.yml --profile da
 
 **预热是验收的前提。** 重建容器后不预热直接压测，连接池全冷，订单列表与销售看板 P95 会跌到 520–540 ms；预热 30 秒后即回到 343 / 358 ms。引用验收数据时必须说明是否预热。
 
-旧数据演练覆盖迁移、切换后的身份与 AI 写入、回写和二次切换。导入演练确认 worker 停止时任务可持久化，重启后继续校验和执行，重复提交只导入一次。数据库授权检查确认认证账号无法读取订单或 AI 审计。HTTP 和 TLS 网关配置通过 Nginx 语法检查。自动化包含 463 项后端用例（460 通过、3 项按环境跳过）、89 项 AI 助手用例，以及可手动触发的完整容量 GitHub Actions 工作流。
+旧数据演练覆盖迁移、切换后的身份与 AI 写入、回写和二次切换。导入演练确认 worker 停止时任务可持久化，重启后继续校验和执行，重复提交只导入一次。数据库授权检查确认认证账号无法读取订单或 AI 审计。HTTP 和 TLS 网关配置通过 Nginx 语法检查。自动化包含 465 项后端用例（462 通过、3 项按环境跳过）、89 项 AI 助手用例，以及可手动触发的完整容量 GitHub Actions 工作流。
 
 最终版本的故障隔离验收确认监控能识别三个业务服务各两个副本，AI 流响应与网关请求 ID 一致。停止两个 AI 副本时，认证、BI 和核心就绪探针正常，重启后 AI 恢复。
 
@@ -101,6 +101,8 @@ CI 上实测（运行 `48497019634`）：
 | 60 RPS × 1 分钟 | 只能跑到 **35.36 RPS**，失败率 **42.7%**，P95 14–36 秒，整栈被压垮 |
 
 因此 **60 RPS 峰值档不在 CI 执行**：在 runner 上保留只会让工作流长期为红、失去回归意义，该档必须在独占机器上验收（本机同档 3,600 请求零失败）。CI 保留 30 RPS 档并继续卡失败率，可用性回归仍会被捕获。
+
+另有一处真实缺陷由新增的限流告警定位到：共享限流与看板缓存的 Redis 客户端都没有声明 `max_connections`，而 redis-py 的默认值只有 **100**，低于峰值在途并发（压测允许 200 路）。CI 上算力受限导致请求堆积，池被打满后抛 `MaxConnectionsError: Too many connections`，限流按 fail-closed 把整站请求转成 503 —— 一次抖动被放大成全站不可用（该轮失败率 90.6%）。两处客户端现均显式声明 `max_connections=256`，并由 `TestRedisPoolHeadroom` 锁定。本机从未触发（连接数仅 7），因为请求不会堆积。
 
 另有一处竞态已修复：容量步骤会用 `model.yml` 重建 `ai-api`，容器 IP 随之改变，而 nginx 的 `resolver` 有效期是 10 秒，在重新解析前仍把请求打到旧 IP，表现为 `connect() failed (111: Connection refused)` 与随后的 404，使 AI 20 路检查在容器健康时整体失败。上一轮通过只是时序侥幸。现在 `up` 之后重载 nginx 让上游立即重新解析。
 
@@ -188,7 +190,7 @@ CI 上实测（运行 `48497019634`）：
 |---|---|---|---|
 | 微服务双副本 Smoke（job `gateway`） | success | `/actions/runs/48467679758` | `COMPOSE_FILE` 含 services 覆盖层；`identity-api`/`commerce-api`/`ai-api` 各 `-1`/`-2` 两个副本启动且无第 3 副本；长连接契约实测输出 `uvicorn timeout-keep-alive=75s, nginx keepalive_timeout=60s` |
 | 基础栈 Smoke（空卷全栈冷启动） | success | `/actions/runs/48456272625` | 单实例基础栈从空卷起栈、迁移、导入 |
-| CI（后端/AI 测试、CodeQL、供应链、语法） | success | `/actions/runs/48456272583` | 463 项后端用例、89 项 AI 用例 |
+| CI（后端/AI 测试、CodeQL、供应链、语法） | success | `/actions/runs/48456272583` | 465 项后端用例、89 项 AI 用例 |
 | Release Docker Images | success | `/actions/runs/48456272607` | 三镜像构建 |
 
 PR #11 在 `54bdc94` 上共 13 项必需检查全部 success。

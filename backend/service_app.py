@@ -148,6 +148,11 @@ def create_app(role: str) -> FastAPI:
             control = Redis(
                 host=control_host, password=main.settings.redis_password,
                 socket_connect_timeout=0.5, socket_timeout=1,
+                # 限流在每个已认证请求的必经路径上。redis-py 默认池上限只有 100，
+                # 低于峰值在途并发（压测允许 200 路）；一旦打满就抛
+                # MaxConnectionsError，并按 fail-closed 把整站请求转成 503。
+                # 实测在算力受限的环境里这会把一次抖动放大成全站不可用。
+                max_connections=256,
             ) if control_host else None
             if control is not None:
                 app.state.shared_limits = SharedLimits(control)
