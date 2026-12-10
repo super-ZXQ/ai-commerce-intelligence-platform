@@ -1,9 +1,12 @@
 # 与 docker-compose.yml 叠加使用。旧栈停写后再迁移旧库。
+# --timeout-keep-alive 必须大于 Nginx upstream 的 keepalive_timeout(60s)：
+# 双方都缓存空闲连接时，谁先关闭，另一方就会复用到已死连接并触发 104 reset。
+# 让服务端保持更久，连接回收永远由 Nginx 侧发起，避免竞态。
 x-service: &service
   build:
     context: .
     dockerfile: Dockerfile
-  command: [uvicorn, backend.service_app:app, --host, "0.0.0.0", --port, "8000"]
+  command: [uvicorn, backend.service_app:app, --host, "0.0.0.0", "--port", "8000", "--timeout-keep-alive", "75"]
   restart: unless-stopped
   security_opt: [no-new-privileges:true]
   networks: [ea-network]

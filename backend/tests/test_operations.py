@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -113,6 +114,33 @@ class TestContainerHardening:
             assert f"${{{variable}:?" in text
         # 覆盖层必须移除构建指令，确保生产只运行固定镜像（db-migrate/data-import/backend/streamlit/ai）。
         assert text.count("build: !reset null") == 5
+
+    def test_uvicorn_keep_alive_outlives_nginx_upstream_pool(self):
+        """服务端空闲超时必须长于 Nginx upstream 的连接池回收时间。
+
+        两侧同时缓存空闲连接时，谁先关闭，另一方就会复用到已被对端关闭的
+        连接，Nginx 报 "recv() failed (104: Connection reset by peer)" 并返回
+        502。这类失败只出现在连接层，应用日志里没有任何痕迹，因此必须在
+        配置层用测试锁住：让 Nginx 的 keepalive_timeout 永远先到期。
+        """
+        compose = (_ROOT / "docker-compose.services.yml").read_text(encoding="utf-8")
+        upstreams = (_ROOT / "deploy" / "nginx.services.upstreams.conf").read_text(
+            encoding="utf-8"
+        )
+
+        match = re.search(r"--timeout-keep-alive\",\s*\"(\d+)\"", compose)
+        assert match, "微服务入口必须显式设置 --timeout-keep-alive"
+        uvicorn_keep_alive = int(match.group(1))
+
+        pool_timeouts = re.findall(r"keepalive_timeout\s+(\d+)s;", upstreams)
+        assert pool_timeouts, "Nginx upstream 必须声明 keepalive_timeout"
+        nginx_pool_timeout = max(int(value) for value in pool_timeouts)
+
+        assert uvicorn_keep_alive > nginx_pool_timeout, (
+            f"uvicorn timeout_keep_alive({uvicorn_keep_alive}s) 必须大于 "
+            f"Nginx keepalive_timeout({nginx_pool_timeout}s)，"
+            "否则会复用到已被对端关闭的空闲连接并产生 502"
+        )
 
 
 class TestObservability:
