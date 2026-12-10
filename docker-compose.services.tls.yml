@@ -1,0 +1,12 @@
+# 用于 docker-compose.yml 与 docker-compose.services.yml 之后。
+services:
+  nginx:
+    volumes:
+      - ./deploy/nginx.services.tls.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/certs:/etc/nginx/certs:ro
+    ports: !override
+      - "${NGINX_HTTP_PORT:-80}:80"
+      - "${NGINX_HTTPS_PORT:-443}:443"
+  identity-api:
+    environment:
+      AUTH_COOKIE_SECURE: "true"

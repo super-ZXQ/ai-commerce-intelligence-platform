@@ -11,6 +11,8 @@
 
 ### 先看一条退款率分析
 
+**[三分钟面试 Demo](backend/static/interview-demo.html)** 是单文件 HTML。下载原始文件后双击打开，按「下一步」或方向键依次演示整体、平台、商品、订单核对和安全拒答。各步骤附有执行轨迹和讲解提示，查询步骤可展开实际 SQL。实时操作入口使用已启动的服务和登录会话。
+
 > 退款率为什么上升？按平台和商品拆开看，给出比较窗口、分子分母和商品样本范围。
 
 首页提供这条问题的评测回放。先看整体退款率，再逐步检查平台、商品聚合 SQL 和订单计数。要发起实时查询，按[快速开始](#快速开始)启动服务并登录 AI 助手。回放数据和评测方法见 [FastAPI / MySQL 实测报告](docs/evaluation/ai-workflow-mysql.md)。
@@ -41,6 +43,7 @@
 | 应用 | 链接 | 说明 |
 |------|------|------|
 | **Docker 统一入口** | `http://localhost/` | 导航页与评测回放 |
+| **面试 Demo** | `http://localhost/static/interview-demo.html` | 五步评测回放与实时操作入口 |
 | **统一登录页** | `http://localhost/login` | 四角色交互登录；写入 HttpOnly 会话 Cookie |
 | **经营工作台** | `http://localhost/workspace` | 登录后默认落地页：总览、AI 问答、销售、RFM、订单、监控 |
 | **BI 数据看板** | `http://localhost/BI/` | 交互式数据大屏 |
@@ -87,7 +90,11 @@ docker compose up -d --build
 docker compose ps
 ```
 
-**服务架构：**
+### 微服务部署（本机与 CI）
+
+使用 `docker-compose.services.yml` 叠加基础配置，在 Nginx 后运行认证、经营分析、AI 三个独立服务。门户继续提供统一入口，导入任务由专用 worker 处理。首次启动使用新卷，现有库的切换和回滚步骤见 [微服务运维说明](docs/MICROSERVICES.md)。
+
+**基础部署与旧库结构（用于迁移与回滚）：**
 
 ```
 docker compose up -d

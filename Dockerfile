@@ -24,7 +24,7 @@ COPY ai-ecommerce-assistant/knowledge_base/ ./ai-ecommerce-assistant/knowledge_b
 # 顶层 sql/ 仅作参考 DDL，运行时由 Alembic 迁移，镜像不需要。
 
 RUN python -c "import agent_core" \
-    && mkdir -p /home/app \
+    && mkdir -p /home/app/import-spool \
     && chown -R 10001:10001 /home/app
 
 # 非 root 运行：应用只读代码与数据卷，不需要任何特权。

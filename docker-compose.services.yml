@@ -1,0 +1,216 @@
+# 与 docker-compose.yml 叠加使用。旧栈停写后再迁移旧库。
+x-service: &service
+  build:
+    context: .
+    dockerfile: Dockerfile
+  command: [uvicorn, backend.service_app:app, --host, "0.0.0.0", --port, "8000"]
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  networks: [ea-network]
+  depends_on:
+    db-split:
+      condition: service_completed_successfully
+
+services:
+  redis:
+    command: !override
+      - sh
+      - -ec
+      - 'exec redis-server /usr/local/etc/redis/redis.conf --requirepass "$$REDIS_PASSWORD" --maxmemory-policy noeviction'
+
+  bi-cache:
+    image: redis:7-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?请设置 REDIS_PASSWORD}
+    command: [sh, -ec, 'exec redis-server --requirepass "$$REDIS_PASSWORD" --maxmemory 128mb --maxmemory-policy allkeys-lru --save ""']
+    networks: [ea-network]
+
+  db-split:
+    <<: *service
+    command: [python, -m, backend.scripts.split_service_databases]
+    restart: "no"
+    healthcheck:
+      disable: true
+    depends_on:
+      db-grant:
+        condition: service_completed_successfully
+    environment:
+      DB_HOST: mysql
+      DB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?请设置 DB_ROOT_PASSWORD}
+      DB_NAME: ${DB_NAME:-ai_commerce_intelligence_platform}
+      IDENTITY_DB_NAME: ${IDENTITY_DB_NAME:-ai_commerce_identity}
+      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD:?请设置 IDENTITY_DB_PASSWORD}
+      AGENT_DB_NAME: ${AGENT_DB_NAME:-ai_commerce_agent}
+      AGENT_DB_PASSWORD: ${AGENT_DB_PASSWORD:?请设置 AGENT_DB_PASSWORD}
+
+  identity-api:
+    <<: *service
+    environment:
+      COMMERCE_SERVICE_ROLE: identity
+      CONTROL_REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?请设置 REDIS_PASSWORD}
+      DEBUG: ${DEBUG:-false}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-ea_session}
+      TRUST_PROXY_HEADERS: "true"
+      JWT_SECRET: ${JWT_SECRET:?请在根目录 .env 中设置 JWT_SECRET}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请在根目录 .env 中设置 ADMIN_PASSWORD}
+      ANALYST_USERNAME: ${ANALYST_USERNAME:-analyst}
+      ANALYST_PASSWORD: ${ANALYST_PASSWORD:-}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+      AUTH_COOKIE_SAMESITE: ${AUTH_COOKIE_SAMESITE:-lax}
+      DB_HOST: mysql
+      DB_NAME: ${IDENTITY_DB_NAME:-ai_commerce_identity}
+      AUTH_DB_USER: ea_identity
+      AUTH_DB_PASSWORD: ${IDENTITY_DB_PASSWORD:?请设置 IDENTITY_DB_PASSWORD}
+      IDENTITY_CLIENT_KEY: ${IDENTITY_CLIENT_KEY:?请设置 IDENTITY_CLIENT_KEY}
+
+  commerce-api:
+    <<: *service
+    depends_on:
+      db-split:
+        condition: service_completed_successfully
+      bi-cache:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    volumes:
+      - import_spool:/home/app/import-spool
+    environment:
+      IMPORT_SPOOL_DIR: /home/app/import-spool
+      COMMERCE_SERVICE_ROLE: commerce
+      CONTROL_REDIS_HOST: redis
+      DEBUG: ${DEBUG:-false}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-ea_session}
+      TRUST_PROXY_HEADERS: "true"
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: ea_app
+      DB_PASSWORD: ${DB_APP_PASSWORD:?请设置 DB_APP_PASSWORD}
+      DB_NAME: ${DB_NAME:-ai_commerce_intelligence_platform}
+      AI_DB_USER: ${AI_DB_USER:-ea_ai}
+      AI_DB_PASSWORD: ${DB_AI_PASSWORD:?请设置 DB_AI_PASSWORD}
+      EVENT_DB_USER: ea_events
+      EVENT_DB_PASSWORD: ${DB_EVENT_PASSWORD:?请设置 DB_EVENT_PASSWORD}
+      IMPORT_DB_USER: ${IMPORT_DB_USER:-ea_import}
+      IMPORT_DB_PASSWORD: ${DB_IMPORT_PASSWORD:-${DB_EVENT_PASSWORD}}
+      REDIS_HOST: bi-cache
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?请设置 REDIS_PASSWORD}
+      REDIS_DB: 0
+      REDIS_SESSION_DB: ${REDIS_SESSION_DB:-1}
+      REDIS_ENABLED: "true"
+      IDENTITY_CLIENT_KEY: ${IDENTITY_CLIENT_KEY:?请设置 IDENTITY_CLIENT_KEY}
+      ORDER_QUERY_KEY: ${ORDER_QUERY_KEY:?请设置 ORDER_QUERY_KEY}
+
+  import-worker:
+    <<: *service
+    command: [python, -m, backend.scripts.run_import_worker]
+    healthcheck:
+      disable: true
+    volumes:
+      - import_spool:/home/app/import-spool
+    environment:
+      COMMERCE_SERVICE_ROLE: commerce
+      IMPORT_SPOOL_DIR: /home/app/import-spool
+      DEBUG: ${DEBUG:-false}
+      DB_HOST: mysql
+      DB_NAME: ${DB_NAME:-ai_commerce_intelligence_platform}
+      IMPORT_DB_USER: ${IMPORT_DB_USER:-ea_import}
+      IMPORT_DB_PASSWORD: ${DB_IMPORT_PASSWORD:-${DB_EVENT_PASSWORD}}
+    stop_grace_period: 30s
+
+  ai-api:
+    <<: *service
+    environment:
+      COMMERCE_SERVICE_ROLE: ai
+      CONTROL_REDIS_HOST: redis
+      DEBUG: ${DEBUG:-false}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-ea_session}
+      TRUST_PROXY_HEADERS: "true"
+      AGENT_SESSION_TTL_SECONDS: ${AGENT_SESSION_TTL_SECONDS:-1800}
+      AGENT_SESSION_MAX_TURNS: ${AGENT_SESSION_MAX_TURNS:-6}
+      AGENT_SESSION_MAX_SESSIONS: ${AGENT_SESSION_MAX_SESSIONS:-1000}
+      AGENT_HISTORY_MAX_CHARS: ${AGENT_HISTORY_MAX_CHARS:-2000}
+      AGENT_PROMPT_ROWS_MAX_CHARS: ${AGENT_PROMPT_ROWS_MAX_CHARS:-4000}
+      AGENT_LLM_MAX_OUTPUT_TOKENS: ${AGENT_LLM_MAX_OUTPUT_TOKENS:-1024}
+      AGENT_MEMORY_ENABLED: ${AGENT_MEMORY_ENABLED:-true}
+      AGENT_MEMORY_TTL_DAYS: ${AGENT_MEMORY_TTL_DAYS:-180}
+      AGENT_MEMORY_MAX_FACTS: ${AGENT_MEMORY_MAX_FACTS:-20}
+      AGENT_MEMORY_MAX_CHARS: ${AGENT_MEMORY_MAX_CHARS:-600}
+      AGENT_EPISODE_ENABLED: ${AGENT_EPISODE_ENABLED:-true}
+      AGENT_EPISODE_VECTOR_ENABLED: ${AGENT_EPISODE_VECTOR_ENABLED:-true}
+      AGENT_EPISODE_EMBEDDING_MODEL: ${AGENT_EPISODE_EMBEDDING_MODEL:-BAAI/bge-small-zh-v1.5}
+      AGENT_EPISODE_TTL_DAYS: ${AGENT_EPISODE_TTL_DAYS:-90}
+      AGENT_EPISODE_MAX_PER_OWNER: ${AGENT_EPISODE_MAX_PER_OWNER:-200}
+      AGENT_EPISODE_TOP_K: ${AGENT_EPISODE_TOP_K:-3}
+      AGENT_EPISODE_MIN_SCORE: ${AGENT_EPISODE_MIN_SCORE:-0.45}
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
+      HF_HOME: /home/app/.cache/huggingface
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      LLM_MODE: ${LLM_MODE:-managed}
+      ALLOW_BYOK: ${ALLOW_BYOK:-false}
+      LLM_PROVIDER_ALLOWLIST: ${LLM_PROVIDER_ALLOWLIST:-api.deepseek.com}
+      AI_MAX_CONCURRENCY: ${AI_MAX_CONCURRENCY:-2}
+      AI_MAX_INFLIGHT_PER_USER: ${AI_MAX_INFLIGHT_PER_USER:-1}
+      AI_DAILY_REQUEST_LIMIT: ${AI_DAILY_REQUEST_LIMIT:-200}
+      AI_QUEUE_TIMEOUT_SECONDS: ${AI_QUEUE_TIMEOUT_SECONDS:-10}
+      AI_QUERY_TIMEOUT_SECONDS: ${AI_QUERY_TIMEOUT_SECONDS:-120}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?请设置 REDIS_PASSWORD}
+      REDIS_DB: 0
+      REDIS_SESSION_DB: ${REDIS_SESSION_DB:-1}
+      REDIS_ENABLED: "true"
+      DB_HOST: mysql
+      DB_NAME: ${AGENT_DB_NAME:-ai_commerce_agent}
+      AUTH_DB_USER: ea_agent
+      AUTH_DB_PASSWORD: ${AGENT_DB_PASSWORD:?请设置 AGENT_DB_PASSWORD}
+      IDENTITY_CLIENT_KEY: ${IDENTITY_CLIENT_KEY:?请设置 IDENTITY_CLIENT_KEY}
+      ORDER_QUERY_KEY: ${ORDER_QUERY_KEY:?请设置 ORDER_QUERY_KEY}
+
+
+  backend:
+    command: [uvicorn, backend.service_app:app, --host, "0.0.0.0", --port, "8000"]
+    environment: !override
+      COMMERCE_SERVICE_ROLE: portal
+      BI_HEALTH_URL: http://streamlit:8501/BI/_stcore/health
+      CONTROL_REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?请设置 REDIS_PASSWORD}
+      DEBUG: ${DEBUG:-false}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-ea_session}
+      TRUST_PROXY_HEADERS: "true"
+      IDENTITY_CLIENT_KEY: ${IDENTITY_CLIENT_KEY:?请设置 IDENTITY_CLIENT_KEY}
+
+  streamlit:
+    container_name: !reset null
+    environment:
+      BACKEND_API_URL: http://nginx:8080
+
+  ai-assistant:
+    environment:
+      BACKEND_API_URL: http://nginx:8080
+
+  nginx:
+    volumes: !override
+      - ./deploy/nginx.services.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/nginx.services.upstreams.conf:/etc/nginx/services/upstreams.conf:ro
+      - ./deploy/nginx.services.routes.conf:/etc/nginx/services/routes.conf:ro
+    depends_on:
+      identity-api:
+        condition: service_started
+      commerce-api:
+        condition: service_started
+      import-worker:
+        condition: service_started
+      ai-api:
+        condition: service_started
+
+volumes:
+  import_spool:
