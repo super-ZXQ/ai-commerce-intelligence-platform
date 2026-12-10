@@ -91,7 +91,20 @@ docker compose -f docker-compose.yml -f docker-compose.services.yml --profile da
 
 结论与处理：延迟 SLO 需要独占机器，托管 runner 做不到。因此 `services_load.py` 新增 `--skip-latency-gate`，工作流在 CI 上用它只报告 P95 而不据此判定；**失败率门槛仍然生效**，可用性回归依旧会让步骤失败。门槛逻辑抽成 `acceptance_passed()` 纯函数，并由 `test_operations.py::TestLoadAcceptanceGate` 锁定「放开延迟不得连带放松失败率」。
 
-CI 上通过的部分：AI 20 路流全部完成（首 token P95 2.274 s）、WebSocket 270/270（render P95 0.303 s）、失败率 0.048%（13 个 503，均来自算力不足导致的 Redis 超时）。
+CI 上实测（运行 `48497019634`）：
+
+| 检查 | 结果 |
+|---|---|
+| AI 20 路流 | 20 路全部完成，首 token P95 2.39 s，同账号并发 429，槽位可复用 |
+| WebSocket 首屏 | 270/270 完成，render P95 0.591 s，无错误 |
+| 30 RPS × 15 分钟 | 26,890 成功 / 110 个 503，失败率 **0.41%**（低于 1% 门槛），P95 600–1294 ms |
+| 60 RPS × 1 分钟 | 只能跑到 **35.36 RPS**，失败率 **42.7%**，P95 14–36 秒，整栈被压垮 |
+
+因此 **60 RPS 峰值档不在 CI 执行**：在 runner 上保留只会让工作流长期为红、失去回归意义，该档必须在独占机器上验收（本机同档 3,600 请求零失败）。CI 保留 30 RPS 档并继续卡失败率，可用性回归仍会被捕获。
+
+另有一处竞态已修复：容量步骤会用 `model.yml` 重建 `ai-api`，容器 IP 随之改变，而 nginx 的 `resolver` 有效期是 10 秒，在重新解析前仍把请求打到旧 IP，表现为 `connect() failed (111: Connection refused)` 与随后的 404，使 AI 20 路检查在容器健康时整体失败。上一轮通过只是时序侥幸。现在 `up` 之后重载 nginx 让上游立即重新解析。
+
+诊断步骤同时单独捞取共享限流的 fail-closed 告警（`共享限流不可用` 等），这些记录通常落在 `logs --tail=60` 之外。
 
 ## 峰值问题的定位与修复
 
