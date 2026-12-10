@@ -120,6 +120,7 @@ docker compose -f docker-compose.yml -f docker-compose.services.yml --profile da
 - 峰值问题已闭环：三个 5xx 分别定位到缓存过期竞态（两个 500）和 keepalive 超时不对齐（502），修复后两档负载共 30,600 请求零 5xx。详见"峰值问题的定位与修复"。
 - 两档验收均在同一最终镜像上通过：30 RPS × 15 分钟与 60 RPS × 1 分钟，常见接口 P95 全部低于门槛，失败率为 0%。
 - Ruff、后端 459 项用例（456 通过、3 项按环境跳过）、AI 助手 89 项用例、Compose（HTTP/TLS）与 Nginx 语法检查全部通过；新增 `test_uvicorn_keep_alive_outlives_nginx_upstream_pool` 锁定长连接契约。
+- 本轮修复已通过 PR #11 提交，GitHub Actions 三个工作流（CI、Docker Compose Smoke、Release Docker Images）共 12 项检查全部 success，含一次真实的全栈冷启动。
 
 ### 隔离验收环境
 
@@ -127,6 +128,15 @@ docker compose -f docker-compose.yml -f docker-compose.services.yml --profile da
 
 ### 仍有的差距
 
-1. **GitHub Actions 尚无实际运行记录。** 工作流已写入 `.github/workflows/services-smoke.yml` 并通过本机 YAML 解析与步骤校验，但推送需要 token 具备 `workflow` scope。当前账号 token 只有 `gist`/`read:org`/`repo`，`git push` 与 `gh api` 均被拒。完成授权后按 PR 流程提交即可取得运行链接。
+1. **`services-smoke.yml` 尚未进入仓库，但 CI 已有实际运行记录。** 该工作流推送需 token 具备 `workflow` scope，当前账号只有 `gist`/`read:org`/`repo`，`git push` 与 `gh api` 均被拒，因此它仍只存在于本地。作为替代证据，本次修复的 PR 触发了仓库既有工作流并在同一镜像上全部通过（见下表）。补齐 scope 后单独提交即可取得该工作流的运行记录。
+
+   | 工作流 | 结论 | 耗时 | 链接 |
+   |---|---|---|---|
+   | CI（后端/AI 测试、CodeQL、供应链、语法） | success | 1m45s–2m30s | `/actions/runs/48456272583` |
+   | Docker Compose Smoke（空卷全栈冷启动） | success | 4m58s | `/actions/runs/48456272625` |
+   | Release Docker Images（三镜像构建） | success | 4m54s–7m43s | `/actions/runs/48456272607` |
+
+   PR：`https://github.com/super-ZXQ/ai-commerce-intelligence-platform/pull/11`（12/12 检查通过）。其中 Compose Smoke 实际启动了完整栈（Nginx + 认证/经营/AI 双副本），可直接验证 keepalive 改动未破坏部署。
+
 2. **真实供应商并发未验收。** 容量测试用 `load/fake_model_entry.py` 以固定延迟替代外部模型，只验证了协议、并发槽位、额度与审计链路，真实 LLM 的延迟分布和限流行为需另行验收。
 3. **线上切换未演练。** 旧库切换与回滚在本机隔离环境验证过，生产数据量与停机窗口需要单独计划。
