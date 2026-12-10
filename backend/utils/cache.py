@@ -409,14 +409,22 @@ def cached(ttl: int = DEFAULT_TTL, *, tags: tuple[str, ...] = (), versioned: boo
             try:
                 async with key_lock.lock:
                     # 用存在性判断而非 get() is not None：
-                    # 缓存值本身可能为 None，误判会导致 single-flight 失效
+                    # 缓存值本身可能为 None，误判会导致 single-flight 失效。
+                    # 但存在性检查与 get() 是两次独立的 Redis 往返，键可能在
+                    # 中间过期：contains 为真、get() 却拿到 None。此时把 None
+                    # 交给 Pydantic 会抛 ValidationError 变成 500（60 RPS 峰值
+                    # 下的 sales-trend/sales-overview 即由此触发）。对带返回注解
+                    # 的函数，None 不是合法业务值，一律按未命中重算；无注解的
+                    # 函数保留「缓存 None」语义，避免重复执行。
                     if await _cache_contains(cache_key):
                         cached_result = await get(cache_key)
-                        return (
-                            return_adapter.validate_python(cached_result)
-                            if return_adapter
-                            else cached_result
-                        )
+                        if cached_result is not None or return_adapter is None:
+                            return (
+                                return_adapter.validate_python(cached_result)
+                                if return_adapter
+                                else cached_result
+                            )
+                        logger.debug(f"缓存键在读取期间过期，重新计算: {cache_key}")
                     result = await func(*args, **kwargs)
                     _cache_metrics["rebuilds"] += 1
                     await set(cache_key, result, ttl=ttl)
@@ -446,3 +454,52 @@ def cleanup_memory_cache() -> int:
     for key in orphan_locks:
         _cache_locks.pop(key, None)
     return len(expired)
+
+
+def dashboard_cache(func: Callable[..., Awaitable[dict]]):
+    """在经营服务内复用最近的聚合快照，后台刷新与分页订单接口互不阻塞。"""
+    import os
+
+    signature = inspect.signature(func)
+    refreshing: dict[str, asyncio.Task] = {}
+
+    @wraps(func)
+    async def wrapper(db, *args, **kwargs):
+        if os.environ.get("COMMERCE_SERVICE_ROLE") != "commerce":
+            return await func(db, *args, **kwargs)
+
+        bound = signature.bind(db, *args, **kwargs)
+        bound.apply_defaults()
+        parameters = {name: value for name, value in bound.arguments.items() if name != "db"}
+        key = f"dashboard:{func.__name__}:{_make_key(**parameters)}"
+
+        async def load(session):
+            started = time.time()
+            result = await func(session, **parameters)
+            await set(key, {"data": result, "started": started}, ttl=15)
+            return result
+
+        async def refresh():
+            # 刷新拥有自己的会话，当前请求可以立即释放其资源。
+            from backend.database import async_session_factory
+
+            client = _redis_client if _redis_available else None
+            lock_key = f"{key}:refresh"
+            try:
+                if client is not None and not await client.set(lock_key, "1", nx=True, ex=8):
+                    return
+                async with async_session_factory() as session:
+                    await load(session)
+            except Exception:  # noqa: BLE001 - 后台任务故障结束后由下一次请求再刷新
+                logger.warning("看板后台刷新失败", exc_info=True)
+            finally:
+                refreshing.pop(key, None)
+
+        cached_snapshot = await get(key)
+        if not isinstance(cached_snapshot, dict) or time.time() - cached_snapshot.get("started", 0) >= 15:
+            return await load(db)
+        if time.time() - cached_snapshot["started"] >= 5 and key not in refreshing and len(refreshing) < 4:
+            refreshing[key] = asyncio.create_task(refresh())
+        return cached_snapshot["data"]
+
+    return wrapper
