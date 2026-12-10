@@ -1,6 +1,7 @@
 """多副本共享的登录保护与滚动窗口限流。"""
 
 import hashlib
+import logging
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
@@ -8,6 +9,8 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from backend.utils.rate_limiter import PRINCIPAL_RATE_LIMITS, _get_client_id, _login_key
+
+logger = logging.getLogger(__name__)
 
 _WINDOW = """
 local now = redis.call('TIME')
@@ -53,6 +56,13 @@ class SharedLimits:
                 _WINDOW, 1, key, seconds * 1000, limit, uuid4().hex,
             )
         except RedisError as exc:
+            # 限流是 fail-closed：Redis 不可用时宁可拒绝，也不能放开配额。
+            # 这类拒绝在网关只会看到一个 503，服务端若不留痕就无从排查，
+            # 因此这里记录限流键与异常类型，便于区分抖动、连接问题和脚本错误。
+            logger.warning(
+                "共享限流不可用，拒绝请求 key=%s scope=%s error=%s: %s",
+                key, scope, type(exc).__name__, exc,
+            )
             raise HTTPException(status_code=503, detail="请求保护服务暂不可用") from exc
         if not allowed:
             raise HTTPException(
@@ -81,9 +91,15 @@ class SharedLimits:
         return f"commerce:login:{digest}:failures", f"commerce:login:{digest}:locked"
 
     async def check_login(self, username: str, client_id: str) -> None:
+        keys = self._login_keys(username, client_id)
         try:
-            remaining = await self.client.ttl(self._login_keys(username, client_id)[1])
+            remaining = await self.client.ttl(keys[1])
         except RedisError as exc:
+            # 锁定状态查不到就必须拒绝登录，否则 Redis 抖动会让暴力破解畅通无阻。
+            logger.warning(
+                "登录锁定检查不可用，拒绝登录 key=%s error=%s: %s",
+                keys[1], type(exc).__name__, exc,
+            )
             raise HTTPException(status_code=503, detail="登录保护服务暂不可用") from exc
         if remaining >= 0:
             raise HTTPException(
@@ -99,6 +115,11 @@ class SharedLimits:
             else:
                 await self.client.eval(_LOGIN_FAILURE, len(keys), *keys, uuid4().hex)
         except RedisError as exc:
+            # 失败次数写不进去会让锁定失效，同样按 fail-closed 拒绝。
+            logger.warning(
+                "登录失败计数写入失败 key=%s success=%s error=%s: %s",
+                keys[0], success, type(exc).__name__, exc,
+            )
             raise HTTPException(status_code=503, detail="登录保护服务暂不可用") from exc
 
 # 同一 Lua 脚本验证个人、全局运行和全局等待三项限制。过期租约由下一次请求回收。
