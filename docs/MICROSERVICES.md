@@ -120,7 +120,7 @@ docker compose -f docker-compose.yml -f docker-compose.services.yml --profile da
 - 峰值问题已闭环：三个 5xx 分别定位到缓存过期竞态（两个 500）和 keepalive 超时不对齐（502），修复后两档负载共 30,600 请求零 5xx。详见"峰值问题的定位与修复"。
 - 两档验收均在同一最终镜像上通过：30 RPS × 15 分钟与 60 RPS × 1 分钟，常见接口 P95 全部低于门槛，失败率为 0%。
 - Ruff、后端 459 项用例（456 通过、3 项按环境跳过）、AI 助手 89 项用例、Compose（HTTP/TLS）与 Nginx 语法检查全部通过；新增 `test_uvicorn_keep_alive_outlives_nginx_upstream_pool` 锁定长连接契约。
-- 本轮修复已通过 PR #11 提交，在 `1546d01` 上 13 项必需检查全部 success，含微服务双副本 Smoke 与基础栈冷启动各一次（覆盖范围见下节）。
+- 本轮修复已通过 PR #11 提交，在最终提交 `fef79a8` 上 13 项必需检查全部 success，含微服务双副本 Smoke 与基础栈冷启动各一次（覆盖范围见下节）。
 
 ### 隔离验收环境
 
@@ -141,16 +141,16 @@ docker compose -f docker-compose.yml -f docker-compose.services.yml --profile da
 
 二者互补：基础栈 Smoke 证明"从空卷能跑起旧栈"，微服务双副本 Smoke 证明"拆分后的多副本形态在网关后行为正确"。
 
-本次 PR 在提交 `1546d01` 上两套 Smoke 均通过：
+本次 PR 在最终提交 `fef79a8` 上两套 Smoke 均通过：
 
 | 检查 | 结论 | 运行链接 | 实测覆盖 |
 |---|---|---|---|
-| 微服务双副本 Smoke（job `gateway`） | success | `/actions/runs/48462779957` | `COMPOSE_FILE` 含 services 覆盖层；`identity-api`/`commerce-api`/`ai-api` 各 `-1`/`-2` 两个副本启动且无第 3 副本；长连接契约实测输出 `uvicorn timeout-keep-alive=75s, nginx keepalive_timeout=60s` |
+| 微服务双副本 Smoke（job `gateway`） | success | `/actions/runs/48465602999` | `COMPOSE_FILE` 含 services 覆盖层；`identity-api`/`commerce-api`/`ai-api` 各 `-1`/`-2` 两个副本启动且无第 3 副本；长连接契约实测输出 `uvicorn timeout-keep-alive=75s, nginx keepalive_timeout=60s` |
 | 基础栈 Smoke（空卷全栈冷启动） | success | `/actions/runs/48456272625` | 单实例基础栈从空卷起栈、迁移、导入 |
 | CI（后端/AI 测试、CodeQL、供应链、语法） | success | `/actions/runs/48456272583` | 459 项后端用例、89 项 AI 用例 |
 | Release Docker Images | success | `/actions/runs/48456272607` | 三镜像构建 |
 
-PR #11 在 `1546d01` 上共 13 项必需检查全部 success。
+PR #11 在 `fef79a8` 上共 13 项必需检查全部 success。同一份双副本 Smoke 在上一提交 `1546d01` 上也曾通过（`/actions/runs/48462779957`），可作交叉印证。
 
 ### 仍有的差距
 
