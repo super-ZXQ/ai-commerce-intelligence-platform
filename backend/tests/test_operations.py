@@ -378,3 +378,39 @@ class TestBackupAndGrantScripts:
         text = (_ROOT / ".gitignore").read_text(encoding="utf-8")
         assert "deploy/certs/" in text
         assert "backups/" in text
+
+
+class TestLoadAcceptanceGate:
+    """压测脚本的验收门槛：延迟可放开，失败率不可放开。"""
+
+    @staticmethod
+    def _module():
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "services_load", _ROOT / "load" / "services_load.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_latency_gate_enforced_by_default(self):
+        module = self._module()
+        assert module.acceptance_passed(0.0, {"/api/orders": 400.0}) is True
+        assert module.acceptance_passed(0.0, {"/api/orders": 600.0}) is False
+        # RFM 门槛是 2 秒，看板与订单是 500 毫秒。
+        assert module.acceptance_passed(0.0, {"/api/rfm/overview": 1800.0}) is True
+        assert module.acceptance_passed(0.0, {"/api/rfm/overview": 2100.0}) is False
+
+    def test_streaming_and_event_paths_are_exempt(self):
+        module = self._module()
+        p95 = {"/api/ai/stream": 3400.0, "/api/order-events": 400.0}
+        assert module.acceptance_passed(0.0, p95) is True
+
+    def test_skipping_latency_gate_still_fails_on_error_rate(self):
+        """CI 放开延迟门槛后，失败率仍是硬约束，否则回归会静默通过。"""
+        module = self._module()
+        slow = {"/api/orders": 1200.0, "/api/bi/sales-dashboard": 1900.0}
+        assert module.acceptance_passed(0.0005, slow, gate_latency=False) is True
+        assert module.acceptance_passed(0.02, slow, gate_latency=False) is False
+        assert module.acceptance_passed(0.02, {}, gate_latency=True) is False

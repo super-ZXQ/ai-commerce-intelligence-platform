@@ -27,10 +27,32 @@ PATHS = (
     "/api/orders?page_size=20",
 )
 
+# 流式问答与事件写入的耗时由模型延迟和写入链路决定，不属于看板/订单 SLO。
+LATENCY_EXEMPT = frozenset({"/api/ai/stream", "/api/order-events"})
+MAX_ERROR_RATE = 0.01
+
+
+def acceptance_passed(error_rate: float, p95: dict[str, float], *, gate_latency: bool = True) -> bool:
+    """判定一档压测是否通过。
+
+    失败率是可用性信号，任何环境都必须守。延迟门槛只在独占机器上有意义：
+    共享 runner 上压测进程与全栈同机争抢 CPU，同一份代码会稳定超出 SLO
+    （实测 3–10 倍），因此 CI 只报告 P95 而不据此判定。
+    """
+    if error_rate >= MAX_ERROR_RATE:
+        return False
+    if not gate_latency:
+        return True
+    return all(
+        value <= (2000 if "/rfm" in path else 500)
+        for path, value in p95.items()
+        if path not in LATENCY_EXEMPT
+    )
+
 
 async def run(
     url: str, duration: int, rps: int, tokens: list[str],
-    ai_tokens: list[str], writer_tokens: list[str],
+    ai_tokens: list[str], writer_tokens: list[str], *, gate_latency: bool = True,
 ) -> bool:
     outcomes = Counter()
     latencies = defaultdict(list)
@@ -102,10 +124,7 @@ async def run(
         "status_counts": outcomes, "error_rate": round(error_rate, 5),
         "p95_ms": {key: round(value, 1) for key, value in p95.items()},
     }, ensure_ascii=False))
-    return error_rate < 0.01 and all(
-        value <= (2000 if "/rfm" in path else 500) for path, value in p95.items()
-        if path not in {"/api/ai/stream", "/api/order-events"}
-    )
+    return acceptance_passed(error_rate, p95, gate_latency=gate_latency)
 
 
 def main() -> None:
@@ -115,6 +134,10 @@ def main() -> None:
     parser.add_argument("--rps", type=int, default=30)
     parser.add_argument("--ai-tokens", type=Path)
     parser.add_argument("--writer-tokens", type=Path)
+    parser.add_argument(
+        "--skip-latency-gate", action="store_true",
+        help="只报告 P95 而不据此判定失败，用于共享 runner；失败率门槛仍然生效",
+    )
     args = parser.parse_args()
     if urlsplit(args.url).hostname not in {"127.0.0.1", "localhost", "::1"}:
         parser.error("仅支持本地隔离验收环境")
@@ -123,7 +146,10 @@ def main() -> None:
         parser.error("需要测试令牌，且时长和速率必须在允许范围内")
     ai_tokens = args.ai_tokens.read_text().splitlines() if args.ai_tokens else []
     writer_tokens = args.writer_tokens.read_text().splitlines() if args.writer_tokens else []
-    passed = asyncio.run(run(args.url, args.seconds, args.rps, tokens, ai_tokens, writer_tokens))
+    passed = asyncio.run(run(
+        args.url, args.seconds, args.rps, tokens, ai_tokens, writer_tokens,
+        gate_latency=not args.skip_latency_gate,
+    ))
     raise SystemExit(0 if passed else 1)
 
 
