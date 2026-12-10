@@ -1,0 +1,151 @@
+name: Microservices smoke
+
+on:
+  pull_request:
+    paths:
+      - 'backend/**'
+      - 'agent_core/**'
+      - 'deploy/**'
+      - 'load/**'
+      - '*compose*.yml'
+      - 'Dockerfile*'
+      - 'streamlit_app.py'
+      - 'bi_api.py'
+      - '.github/workflows/services-smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      COMPOSE_PROJECT_NAME: ea-services-ci
+      COMPOSE_FILE: docker-compose.yml:docker-compose.services.yml
+      DB_ROOT_PASSWORD: ci-test-root
+      DB_APP_PASSWORD: ci-test-app
+      DB_AI_PASSWORD: ci-test-ai
+      DB_SYNC_PASSWORD: ci-test-sync
+      DB_EVENT_PASSWORD: ci-test-event
+      DB_AUTH_PASSWORD: ci-test-legacy-auth
+      DB_MIGRATE_PASSWORD: ci-test-migrate
+      IDENTITY_DB_PASSWORD: ci-test-identity
+      AGENT_DB_PASSWORD: ci-test-agent
+      REDIS_PASSWORD: ci-test-redis
+      JWT_SECRET: ci-test-signing-key-for-test-environment-only
+      ADMIN_PASSWORD: ci-test-admin
+      IDENTITY_CLIENT_KEY: ci-test-identity-internal
+      ORDER_QUERY_KEY: ci-test-order-internal
+      NGINX_PORT: '127.0.0.1:18089'
+      DEBUG: 'true'
+      AGENT_EPISODE_VECTOR_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - name: 构建并启动双副本
+        run: docker compose up -d --build --scale identity-api=2 --scale commerce-api=2 --scale ai-api=2
+      - name: 导入初始化样本
+        run: docker compose --profile data-import run --rm data-import --mode bootstrap
+      - name: 验证网关与权限
+        run: |
+          python - <<'PY'
+          import http.cookiejar
+          import json
+          import urllib.error
+          import urllib.request
+
+          base = 'http://127.0.0.1:18089'
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+          def check(path, expected=200, data=None, bearer=None):
+              headers = {'Content-Type': 'application/json'}
+              if bearer:
+                  headers['Authorization'] = f'Bearer {bearer}'
+              request = urllib.request.Request(base + path, data=data, headers=headers)
+              try:
+                  response = opener.open(request, timeout=12)
+              except urllib.error.HTTPError as exc:
+                  response = exc
+              with response:
+                  if response.status != expected:
+                      raise RuntimeError(f'{path}: {response.status}, expected {expected}')
+                  return response.read()
+
+          login = check('/api/auth/login', data=b'{"username":"admin","password":"ci-test-admin"}')
+          token = json.loads(login)['access_token']
+          dashboard = json.loads(check('/api/bi/sales-dashboard'))
+          if dashboard['options']['order_count'] != 102287:
+              raise RuntimeError('订单基线行数不符')
+          check('/api/bi/rfm-dashboard?reference_date=2025-12-31')
+          check('/api/ai/config')
+          check('/api/ai/memories')
+          check('/workspace')
+          check('/BI/')
+          check('/ai/')
+          check('/internal/v1/auth/introspect', expected=404)
+          check('/api/auth/logout', data=b'{}')
+          check('/api/orders', expected=401, bearer=token)
+          PY
+      - name: 演练旧库切换和回滚
+        run: docker compose run --rm --no-deps -T -e EA_TEST_SEED=isolated db-split python - < load/services_migration_check.py
+      - name: 校验网关长连接契约
+        run: |
+          # uvicorn 的空闲超时必须长于 Nginx upstream 连接池的 keepalive_timeout，
+          # 否则 Nginx 会复用到已被服务端关闭的连接，报 104 reset 并返回 502。
+          set -eu
+          keep_alive=$(docker compose exec -T commerce-api sh -c 'cat /proc/1/cmdline | tr "\\0" " "' | grep -o 'timeout-keep-alive [0-9]*' | awk '{print $2}')
+          pool_timeout=$(docker compose exec -T nginx grep -m1 'keepalive_timeout' /etc/nginx/services/upstreams.conf | grep -o '[0-9]*s' | tr -d 's')
+          echo "uvicorn timeout-keep-alive=${keep_alive}s, nginx keepalive_timeout=${pool_timeout}s"
+          if [ -z "$keep_alive" ] || [ -z "$pool_timeout" ]; then
+            echo "无法读取长连接配置" >&2; exit 1
+          fi
+          if [ "$keep_alive" -le "$pool_timeout" ]; then
+            echo "uvicorn timeout-keep-alive 必须大于 nginx keepalive_timeout" >&2; exit 1
+          fi
+      - name: 完整容量验收
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python -m pip install httpx==0.28.1 streamlit==1.58.0 websockets==17.3
+          cat > "$RUNNER_TEMP/model.yml" <<EOF
+          services:
+            ai-api:
+              command: [uvicorn, fake_model_entry:app, --host, "0.0.0.0", --port, "8000", "--timeout-keep-alive", "75"]
+              environment:
+                AI_MAX_CONCURRENCY: 20
+                LLM_API_KEY: ""
+                AGENT_EPISODE_ENABLED: "false"
+              volumes:
+                - "$PWD/load/fake_model_entry.py:/app/fake_model_entry.py:ro"
+          EOF
+          export COMPOSE_FILE="$COMPOSE_FILE:$RUNNER_TEMP/model.yml"
+          export DEBUG=false MYSQL_CPUS=4
+          # DEBUG=false 时引导密码必须是 bcrypt 哈希。注意 ensure_bootstrap_users
+          # 只在 auth_users 为空时生效，而前一步已登录过 admin，所以这里不会重置
+          # 密码；该赋值的作用是让 identity-api 通过生产配置校验。
+          export ADMIN_PASSWORD="$(docker compose exec -T identity-api python -c 'import bcrypt; print(bcrypt.hashpw(b"ci-test-admin", bcrypt.gensalt()).decode())')"
+          docker compose up -d --wait --scale identity-api=2 --scale commerce-api=2 --scale ai-api=2 --scale streamlit=2
+          umask 077
+          docker compose exec -T -e EA_TEST_SEED=isolated identity-api python - < load/services_seed.py > "$RUNNER_TEMP/actors.json"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ['RUNNER_TEMP'])
+          actors = json.loads((root / 'actors.json').read_text())
+          for role, tokens in actors.items():
+              (root / f'{role}.tokens').write_text(chr(10).join(tokens) + chr(10))
+          PY
+          python load/services_ai_check.py < "$RUNNER_TEMP/analyst.tokens"
+          python load/services_websocket_check.py < "$RUNNER_TEMP/viewer.tokens"
+          python load/services_load.py --seconds 900 --rps 30 --ai-tokens "$RUNNER_TEMP/analyst.tokens" --writer-tokens "$RUNNER_TEMP/ingest.tokens" < "$RUNNER_TEMP/viewer.tokens"
+          python load/services_load.py --seconds 60 --rps 60 --ai-tokens "$RUNNER_TEMP/analyst.tokens" --writer-tokens "$RUNNER_TEMP/ingest.tokens" < "$RUNNER_TEMP/viewer.tokens"
+      - name: 诊断失败
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail=60
+      - name: 清理隔离环境
+        if: always()
+        run: docker compose down -v --remove-orphans

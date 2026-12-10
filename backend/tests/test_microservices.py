@@ -1,7 +1,12 @@
+import logging
+
 import pytest
+from fastapi import HTTPException
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from agent_core.sql_safety import SQLValidationError, validate_and_limit_sql
 from backend.service_app import create_app
+from backend.utils.shared_limits import SharedLimits
 
 
 def test_domain_routes_and_gateway_documentation():
@@ -36,3 +41,45 @@ def test_anonymous_order_query_rejects_input_placeholders():
             "SELECT * FROM orders WHERE user_name = :owner",
             orders_projection=("order_seq_id",),
         )
+
+
+class _BrokenRedis:
+    """模拟 Redis 不可用：任何命令都抛 RedisError。"""
+
+    async def eval(self, *args, **kwargs):
+        raise RedisConnectionError("connection reset by peer")
+
+    async def ttl(self, *args, **kwargs):
+        raise RedisConnectionError("connection reset by peer")
+
+    async def delete(self, *args, **kwargs):
+        raise RedisConnectionError("connection reset by peer")
+
+
+@pytest.mark.asyncio
+async def test_shared_limits_fail_closed_rejection_leaves_trace(caplog):
+    """Redis 不可用时必须拒绝而不是放开配额，且拒绝要在服务端留痕。
+
+    这类拒绝在网关只表现为一个 503，服务端若不记录限流键与异常类型，
+    运维就无法区分 Redis 抖动、连接问题和脚本错误，只能反复靠猜。
+    """
+    shared = SharedLimits(_BrokenRedis())
+
+    with caplog.at_level(logging.WARNING, logger="backend.utils.shared_limits"):
+        with pytest.raises(HTTPException) as window_error:
+            await shared._window("commerce:ip:api:10.0.0.1", 6000, 60)
+        assert window_error.value.status_code == 503
+        assert "commerce:ip:api:10.0.0.1" in caplog.text
+        assert "ConnectionError" in caplog.text
+
+        with pytest.raises(HTTPException) as login_error:
+            await shared.check_login("alice", "10.0.0.1")
+        assert login_error.value.status_code == 503
+
+        with pytest.raises(HTTPException) as record_error:
+            await shared.record_login("alice", "10.0.0.1", success=False)
+        assert record_error.value.status_code == 503
+
+    # 登录键是摘要，日志里不能出现明文用户名，否则等于把凭据写进日志。
+    assert "alice" not in caplog.text
+    assert caplog.text.count("WARNING") == 3

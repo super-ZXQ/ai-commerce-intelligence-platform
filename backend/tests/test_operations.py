@@ -3,17 +3,35 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from backend.config import Settings
 from backend.utils.logging_config import JsonFormatter
 
 _ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_compose_services(path: Path) -> dict:
+    """解析 Compose 文件的 services 段。
+
+    Compose 的扩展标签（!override / !reset）PyYAML 不认识，会让 safe_load 抛
+    ConstructorError。这里只关心服务结构，先把标签剥掉再走 safe_load：
+    剥离后 `!override` 退化为普通映射、`!reset null` 退化为 None，语义无损，
+    且不需要自定义 Loader。
+
+    注意只吞标签后的空格/制表符：用 \\s* 会连换行一起吃掉，把块序列
+    `command: !override` 与其下的 `- sh` 合并成一行，导致 ScannerError。
+    """
+    text = re.sub(r"!(?:override|reset)[ \t]*", "", path.read_text(encoding="utf-8"))
+    document = yaml.safe_load(text)
+    return document.get("services", {})
 
 
 def _settings(**overrides) -> Settings:
@@ -113,6 +131,51 @@ class TestContainerHardening:
             assert f"${{{variable}:?" in text
         # 覆盖层必须移除构建指令，确保生产只运行固定镜像（db-migrate/data-import/backend/streamlit/ai）。
         assert text.count("build: !reset null") == 5
+
+    def test_uvicorn_keep_alive_outlives_nginx_upstream_pool(self):
+        """服务端空闲超时必须长于 Nginx upstream 的连接池回收时间。
+
+        两侧同时缓存空闲连接时，谁先关闭，另一方就会复用到已被对端关闭的
+        连接，Nginx 报 "recv() failed (104: Connection reset by peer)" 并返回
+        502。这类失败只出现在连接层，应用日志里没有任何痕迹，因此必须在
+        配置层用测试锁住：让 Nginx 的 keepalive_timeout 永远先到期。
+
+        覆盖范围必须是「每一个」跑在 keepalive upstream 后面的 uvicorn 服务，
+        而不是任意一个：portal（backend）不继承 x-service 锚点、自带 command，
+        曾经漏掉该参数，导致 portal 路由仍会偶发 502。
+        """
+        compose_path = _ROOT / "docker-compose.services.yml"
+        upstreams = (_ROOT / "deploy" / "nginx.services.upstreams.conf").read_text(
+            encoding="utf-8"
+        )
+
+        # 用 YAML 解析而不是正则：锚点 x-service 下的 build/command 与服务名
+        # 缩进相同，正则会把锚点成员误判成服务。
+        services = _load_compose_services(compose_path)
+
+        pool_timeouts = re.findall(r"keepalive_timeout\s+(\d+)s;", upstreams)
+        assert pool_timeouts, "Nginx upstream 必须声明 keepalive_timeout"
+        nginx_pool_timeout = max(int(value) for value in pool_timeouts)
+
+        # 这些服务的 upstream 均声明了 keepalive 连接池，必须逐一对齐超时。
+        for service in ("identity-api", "commerce-api", "ai-api", "backend"):
+            assert service in services, f"未找到 {service} 的服务定义"
+            command = services[service].get("command")
+            assert command, f"{service} 缺少 command"
+            joined = " ".join(command) if isinstance(command, list) else str(command)
+            assert "uvicorn" in joined, f"{service} 应当由 uvicorn 启动"
+            match = re.search(r"--timeout-keep-alive[\"']?\s*,?\s*[\"']?(\d+)", joined)
+            assert match, (
+                f"{service} 缺少 --timeout-keep-alive；Nginx upstream 缓存 "
+                f"{nginx_pool_timeout}s 长连接，服务端默认 5s 就会关闭，"
+                "会产生偶发 502"
+            )
+            keep_alive = int(match.group(1))
+            assert keep_alive > nginx_pool_timeout, (
+                f"{service} 的 timeout_keep_alive({keep_alive}s) 必须大于 "
+                f"Nginx keepalive_timeout({nginx_pool_timeout}s)，"
+                "否则会复用到已被对端关闭的空闲连接并产生 502"
+            )
 
 
 class TestObservability:
