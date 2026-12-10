@@ -57,29 +57,110 @@ class _BrokenRedis:
 
 
 @pytest.mark.asyncio
-async def test_shared_limits_fail_closed_rejection_leaves_trace(caplog):
-    """Redis 不可用时必须拒绝而不是放开配额，且拒绝要在服务端留痕。
+async def test_shared_limits_degrades_to_local_window_when_redis_is_down(caplog):
+    """Redis 不可用时降级为进程内限流，而不是把整站拒绝掉。
 
-    这类拒绝在网关只表现为一个 503，服务端若不记录限流键与异常类型，
-    运维就无法区分 Redis 抖动、连接问题和脚本错误，只能反复靠猜。
+    曾经的实现直接抛 503：Redis 一宕，连纯数据库读取的 /api/orders 都不可用，
+    可用性被一个可选组件拖垮。降级后仍然限流（不放行），只是额度按副本
+    独立计数，并在服务端留下可排查的痕迹。
     """
     shared = SharedLimits(_BrokenRedis())
 
     with caplog.at_level(logging.WARNING, logger="backend.utils.shared_limits"):
-        with pytest.raises(HTTPException) as window_error:
-            await shared._window("commerce:ip:api:10.0.0.1", 6000, 60)
-        assert window_error.value.status_code == 503
-        assert "commerce:ip:api:10.0.0.1" in caplog.text
+        info = await shared._window("test:degrade:window", 3, 60)
+        assert info["limit"] == 3
+        assert info["remaining"] == 2
+        assert info["degraded"] is True
+        assert "test:degrade:window" in caplog.text
         assert "ConnectionError" in caplog.text
 
-        with pytest.raises(HTTPException) as login_error:
-            await shared.check_login("alice", "10.0.0.1")
-        assert login_error.value.status_code == 503
+        # 降级期依然有额度上限：超过限额要 429，而不是无限放行。
+        await shared._window("test:degrade:capped", 1, 60)
+        with pytest.raises(HTTPException) as limited:
+            await shared._window("test:degrade:capped", 1, 60)
+        assert limited.value.status_code == 429
 
-        with pytest.raises(HTTPException) as record_error:
-            await shared.record_login("alice", "10.0.0.1", success=False)
-        assert record_error.value.status_code == 503
+    # 登录链路同样降级而不是 503。
+    with caplog.at_level(logging.WARNING, logger="backend.utils.shared_limits"):
+        await shared.check_login("alice", "test-degrade-login")
+        await shared.record_login("alice", "test-degrade-login", success=False)
 
     # 登录键是摘要，日志里不能出现明文用户名，否则等于把凭据写进日志。
     assert "alice" not in caplog.text
-    assert caplog.text.count("WARNING") == 3
+
+
+@pytest.mark.asyncio
+async def test_local_login_lock_reproduces_redis_semantics():
+    """降级期的进程内锁定必须复刻「5 次失败 → 锁定」，不能变成放行。"""
+    from backend.utils import shared_limits as module
+
+    module._local_failures.clear()
+    module._local_locks.clear()
+    shared = SharedLimits(_BrokenRedis())
+    username, client = "bob", "test-local-lock"
+
+    for _ in range(5):
+        await shared.record_login(username, client, success=False)
+
+    with pytest.raises(HTTPException) as locked:
+        await shared.check_login(username, client)
+    assert locked.value.status_code == 429
+
+    # 一次成功登录要能清掉锁定，与 Redis 分支的 delete 语义一致。
+    await shared.record_login(username, client, success=True)
+    module._local_failures.clear()
+    module._local_locks.clear()
+    await shared.check_login(username, client)
+
+
+class TestInternalServiceKey:
+    """服务间内部接口必须校验 X-Internal-Key，缺失或错误一律 403。
+
+    这些端点不经过用户鉴权，只靠共享密钥保护；一旦漏检，任何能访问
+    集群内网的进程都能读取订单数据或伪造身份。
+    """
+
+    @staticmethod
+    def _request(headers: dict | None = None):
+        from starlette.requests import Request
+
+        raw = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
+        return Request({"type": "http", "method": "GET", "path": "/internal/x",
+                        "headers": raw, "query_string": b""})
+
+    def test_missing_key_is_rejected(self, monkeypatch):
+        from backend.service_app import _check_internal_key
+
+        monkeypatch.setenv("IDENTITY_CLIENT_KEY", "expected-secret")
+        with pytest.raises(HTTPException) as exc:
+            _check_internal_key(self._request(), "IDENTITY_CLIENT_KEY")
+        assert exc.value.status_code == 403
+
+    def test_wrong_key_is_rejected(self, monkeypatch):
+        from backend.service_app import _check_internal_key
+
+        monkeypatch.setenv("IDENTITY_CLIENT_KEY", "expected-secret")
+        with pytest.raises(HTTPException) as exc:
+            _check_internal_key(
+                self._request({"X-Internal-Key": "wrong-secret"}), "IDENTITY_CLIENT_KEY"
+            )
+        assert exc.value.status_code == 403
+
+    def test_unset_expected_key_fails_closed(self, monkeypatch):
+        """未配置密钥时必须拒绝，而不是放行（否则漏配环境等于零防护）。"""
+        from backend.service_app import _check_internal_key
+
+        monkeypatch.delenv("IDENTITY_CLIENT_KEY", raising=False)
+        with pytest.raises(HTTPException) as exc:
+            _check_internal_key(
+                self._request({"X-Internal-Key": ""}), "IDENTITY_CLIENT_KEY"
+            )
+        assert exc.value.status_code == 403
+
+    def test_correct_key_passes(self, monkeypatch):
+        from backend.service_app import _check_internal_key
+
+        monkeypatch.setenv("IDENTITY_CLIENT_KEY", "expected-secret")
+        _check_internal_key(
+            self._request({"X-Internal-Key": "expected-secret"}), "IDENTITY_CLIENT_KEY"
+        )

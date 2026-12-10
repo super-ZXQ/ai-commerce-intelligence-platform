@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from agent_core.context import build_history_window
@@ -350,6 +352,49 @@ async def test_runtime_retries_sql_only_once_with_sanitized_trace() -> None:
     assert calls.count("execute") == 2
     assert state["result"].rows == [{"sales": 10}]
     assert "sensitive database detail" not in " ".join(step.summary for step in state["result"].steps)
+
+
+@pytest.mark.asyncio
+async def test_runtime_bounds_retries_when_execution_keeps_failing() -> None:
+    """执行持续失败时重试必须有界，否则模型或数据库异常会让图无限自环。
+
+    上一条测试只覆盖「失败一次后恢复」；持续失败才是死循环风险，
+    没有上限时 generate/execute 会一直循环下去。
+    """
+    calls: list[str] = []
+
+    async def retrieve(_query: str) -> list[AgentSource]:
+        return []
+
+    async def schema() -> str:
+        return "orders(payment_amount DECIMAL)"
+
+    async def generate(_query, _schema, _history, _sources, _error) -> ModelResponse:
+        calls.append("generate")
+        return ModelResponse("SELECT SUM(payment_amount) AS sales FROM orders", total_tokens=5)
+
+    async def execute(_sql: str) -> list[dict]:
+        calls.append("execute")
+        raise RuntimeError("数据库持续不可用")
+
+    async def answer(_query, _intent, _history, _sources, _sql, _rows) -> ModelResponse:
+        calls.append("answer")
+        return ModelResponse("查询失败", total_tokens=1)
+
+    runtime = AgentRuntime(
+        retriever=retrieve, schema_loader=schema, sql_generator=generate,
+        sql_executor=execute, answer_generator=answer,
+    )
+    state = await asyncio.wait_for(runtime.invoke("查询销售额", owner="alice", thread_id="t"), timeout=20)
+
+    # 一次初始执行 + 一次重试；再多就是死循环。
+    assert calls.count("execute") == 2
+    # 失败分支不再调用模型生成回答，直接返回可控失败说明（避免浪费额度）。
+    assert calls.count("answer") == 0
+    assert "查询执行失败" in state["result"].answer
+    assert state["result"].rows == []
+    # 原始异常细节不能泄露给调用方。
+    assert "数据库持续不可用" not in state["result"].answer
 
 
 @pytest.mark.asyncio

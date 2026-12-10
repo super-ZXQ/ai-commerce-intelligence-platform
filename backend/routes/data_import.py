@@ -241,7 +241,9 @@ async def list_import_rows(
     run_id: int,
     row_status: str = Query("valid", alias="status", description="valid/conflict/invalid/skipped/imported/failed"),
     page: int = Query(1, ge=1),
-    page_size: int = Query(100, ge=1),
+    # 上限取自 settings.data_import_preview_rows；这里不写死 le，避免配置与
+    # 声明漂移。超限由服务层返回 422，与文档「单页最多 100 行」一致。
+    page_size: int = Query(100, ge=1, description="每页行数，上限由 data_import_preview_rows 决定"),
     db: AsyncSession = Depends(get_import_db),
     principal: Principal = Depends(require_scope(SCOPE_DATA_IMPORT)),
 ):
